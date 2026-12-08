@@ -52,6 +52,7 @@ struct LSP_Pos
    datetime          t1, t2;
    double            entry, tp, sl;
    int               result;   // 0 open, +1 win (TP hit), -1 loss (SL hit)
+   double            prevLp;   // last price seen for edge-triggered crossing
   };
 
 LSP_Pos  g_pos[];
@@ -139,6 +140,15 @@ double LastPrice()
 void ComputeProgress(const LSP_Pos &p, const double lp,
                      double &bandA, double &bandB, bool &profit, int &pct)
   {
+   //--- finished positions: band freezes at the actual TP/SL hit level
+   if(p.result != 0)
+     {
+      bandA  = p.entry;
+      bandB  = (p.result > 0) ? p.tp : p.sl;
+      profit = (p.result > 0);
+      pct    = 100;
+      return;
+     }
    double slDist = MathAbs(p.entry - p.sl);
    double tpDist = MathAbs(p.tp - p.entry);
    profit = (p.dir > 0) ? (lp >= p.entry) : (lp <= p.entry);
@@ -311,10 +321,16 @@ void UpdateProgressAll()
 
    for(int i = 0; i < ArraySize(g_pos); i++)
      {
-      if(g_pos[i].result == 0)
+      if(g_pos[i].result == 0 && g_pos[i].prevLp > 0)
         {
-         bool win  = (g_pos[i].dir > 0) ? (lp >= g_pos[i].tp) : (lp <= g_pos[i].tp);
-         bool loss = (g_pos[i].dir > 0) ? (lp <= g_pos[i].sl) : (lp >= g_pos[i].sl);
+         //--- edge-triggered: count only a real crossing since the last tick,
+         //    not a price that merely sits beyond the level (prevents adopted
+         //    old boxes from retro-counting)
+         double prev = g_pos[i].prevLp;
+         bool win  = (g_pos[i].dir > 0) ? (prev < g_pos[i].tp && lp >= g_pos[i].tp)
+                                        : (prev > g_pos[i].tp && lp <= g_pos[i].tp);
+         bool loss = (g_pos[i].dir > 0) ? (prev > g_pos[i].sl && lp <= g_pos[i].sl)
+                                        : (prev < g_pos[i].sl && lp >= g_pos[i].sl);
          if(win || loss)
            {
             datetime bt = iTime(_Symbol, _Period, 0);
@@ -323,6 +339,7 @@ void UpdateProgressAll()
             SetResult(i, win ? 1 : -1);
            }
         }
+      g_pos[i].prevLp = lp;
       UpdatePos(g_pos[i], true);
      }
    ChartRedraw();
@@ -613,6 +630,7 @@ int CreatePos(const datetime t, const double price, const int dir)
    p.t2     = (datetime)((long)t + (long)InpBoxBars * PeriodSeconds());
    p.entry  = price;
    p.result = 0;
+   p.prevLp = LastPrice();
    double dist = InpDefaultDistPoints * _Point;
    double rr   = MathMax(0.1, InpDefaultRR);
    p.tp    = price + dir * dist;
@@ -1211,6 +1229,9 @@ void RebuildFromChart()
       else
          if(StringFind(le, "LOST") >= 0)
             p.result = -1;
+      //--- adopted boxes must not retro-count on the next tick: start the
+      //    edge-trigger from the CURRENT price
+      p.prevLp = LastPrice();
 
       int n = ArraySize(g_pos);
       ArrayResize(g_pos, n + 1);

@@ -50,6 +50,7 @@ struct LSP_Pos
    int               dir;      // +1 long, -1 short
    datetime          t1, t2;
    double            entry, tp, sl;
+   int               result;   // 0 open, +1 win (TP hit), -1 loss (SL hit)
   };
 
 LSP_Pos  g_pos[];
@@ -68,6 +69,8 @@ bool     g_ctrlDown      = false;  // real Ctrl state from key events
 uint     g_lastClickMs   = 0;      // double-click on chart (pixel based)
 int      g_lastClickX    = 0;
 int      g_lastClickY    = 0;
+int      g_wins          = 0;      // session statistics
+int      g_losses        = 0;
 
 const string BTN_LONG  = "LSPB_LONG";
 const string BTN_SHORT = "LSPB_SHORT";
@@ -113,6 +116,102 @@ color BlendColor(const color fg, const color bg, const double alpha)
    int g = (int)MathRound(bgn + (fgn - bgn) * alpha);
    int b = (int)MathRound(bb + (fb - bb) * alpha);
    return((color)((r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)));
+  }
+
+//+------------------------------------------------------------------+
+//| Live price & progress math                                       |
+//+------------------------------------------------------------------+
+double LastPrice()
+  {
+   double lp = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(lp <= 0)
+      lp = SymbolInfoDouble(_Symbol, SYMBOL_LAST);
+   if(lp <= 0)
+      lp = iClose(_Symbol, _Period, 0);
+   return(lp);
+  }
+
+//--- band = entry..(clamped live price) on the current side; pct = progress %
+void ComputeProgress(const LSP_Pos &p, const double lp,
+                     double &bandA, double &bandB, bool &profit, int &pct)
+  {
+   double slDist = MathAbs(p.entry - p.sl);
+   double tpDist = MathAbs(p.tp - p.entry);
+   profit = (p.dir > 0) ? (lp >= p.entry) : (lp <= p.entry);
+   if(profit)
+     {
+      double cl = (p.dir > 0) ? MathMin(lp, p.tp) : MathMax(lp, p.tp);
+      bandA = p.entry;
+      bandB = cl;
+      pct   = (tpDist > 0) ? (int)MathRound(MathAbs(cl - p.entry) / tpDist * 100.0) : 0;
+     }
+   else
+     {
+      double cl = (p.dir > 0) ? MathMax(lp, p.sl) : MathMin(lp, p.sl);
+      bandA = p.entry;
+      bandB = cl;
+      pct   = (slDist > 0) ? (int)MathRound(MathAbs(cl - p.entry) / slDist * 100.0) : 0;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Per-tick: move progress bands, detect TP/SL hits, update stats   |
+//+------------------------------------------------------------------+
+void UpdateProgressAll()
+  {
+   if(ArraySize(g_pos) == 0)
+      return;
+   double lp = LastPrice();
+   if(lp <= 0)
+      return;
+   static double lastLp = 0;
+   if(lp == lastLp)
+      return;                       // nothing moved since last tick
+   lastLp = lp;
+
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].result == 0)
+        {
+         bool win  = (g_pos[i].dir > 0) ? (lp >= g_pos[i].tp) : (lp <= g_pos[i].tp);
+         bool loss = (g_pos[i].dir > 0) ? (lp <= g_pos[i].sl) : (lp >= g_pos[i].sl);
+         if(win || loss)
+           {
+            g_pos[i].result = win ? 1 : -1;
+            if(win) g_wins++; else g_losses++;
+            UpdateStats();
+           }
+        }
+      UpdatePos(g_pos[i], true);
+     }
+   ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
+//| Win/loss statistics label                                        |
+//+------------------------------------------------------------------+
+void UpdateStats()
+  {
+   string nm = "LSPB_STAT";
+   if(ObjectFind(0, nm) < 0)
+     {
+      ObjectCreate(0, nm, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, 172);
+      ObjectSetString(0, nm, OBJPROP_FONT, "Arial");
+      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 9);
+      ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_RIGHT_UPPER);
+      ObjectSetInteger(0, nm, OBJPROP_COLOR, clrSilver);
+      ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+     }
+   ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, 10);
+   int tot = g_wins + g_losses;
+   string txt = (tot > 0)
+                ? StringFormat("Closed: %dW %dL  (%.0f%% win rate)", g_wins, g_losses, (double)g_wins / tot * 100.0)
+                : "Closed: 0W 0L";
+   ObjectSetString(0, nm, OBJPROP_TEXT, txt);
+   ChartRedraw();
   }
 
 //+------------------------------------------------------------------+
@@ -255,6 +354,20 @@ void UpdatePos(LSP_Pos &p, const bool full = true)
    if(hl == "T") ObjectSetInteger(0, pf + "T", OBJPROP_WIDTH, InpLineWidth + 2);
    if(hl == "S") ObjectSetInteger(0, pf + "S", OBJPROP_WIDTH, InpLineWidth + 2);
 
+   //--- live progress band (TradingView-style fill of TP/SL box toward price)
+   double lp      = LastPrice();
+   double bandA   = p.entry, bandB = p.entry;
+   bool   profit  = true;
+   int    pct     = 0;
+   if(lp > 0)
+     {
+      ComputeProgress(p, lp, bandA, bandB, profit, pct);
+      color pgCol = BlendColor(profit ? InpColorTP : InpColorSL, bg, MathMin(0.95, a * 1.7));
+      MakeRect(pf + "PG", p.t1, MathMax(bandA, bandB), p.t2, MathMin(bandA, bandB), pgCol);
+      ObjectMove(0, pf + "PG", 0, p.t1, MathMax(bandA, bandB));
+      ObjectMove(0, pf + "PG", 1, p.t2, MathMin(bandA, bandB));
+     }
+
    //--- labels
    if(full)
      {
@@ -268,12 +381,31 @@ void UpdatePos(LSP_Pos &p, const bool full = true)
       if(lots > 0)
          lotsTxt = StringFormat(" | Lots %.2f", lots);
 
+      string resTxt = "";
+      if(p.result > 0)
+         resTxt = " | WON";
+      else
+         if(p.result < 0)
+            resTxt = " | LOST";
+
       MakeLabel(pf + "LE", p.t1, p.entry, InpColorEntry,
-                StringFormat("%s %s @ %s%s", dirTxt, _Symbol, DoubleToString(p.entry, _Digits), lotsTxt));
+                StringFormat("%s %s @ %s%s%s", dirTxt, _Symbol, DoubleToString(p.entry, _Digits), lotsTxt, resTxt));
       MakeLabel(pf + "LT", p.t1, p.tp, InpColorTP,
                 StringFormat("TP %s  (+%.0f points, R %.1f)", DoubleToString(p.tp, _Digits), tpPts, rr));
       MakeLabel(pf + "LS", p.t1, p.sl, InpColorSL,
                 StringFormat("SL %s  (-%.0f points)", DoubleToString(p.sl, _Digits), slPts));
+
+      //--- progress readout at the right edge of the band
+      if(lp > 0)
+        {
+         double slDist = MathAbs(p.entry - p.sl);
+         double rMult  = (slDist > 0) ? (lp - p.entry) * p.dir / slDist : 0;
+         string prTxt  = (p.result > 0) ? "WIN" : (p.result < 0) ? "LOSS"
+                            : StringFormat("%+.2fR  %d%% %s", rMult, pct, profit ? "to TP" : "to SL");
+         MakeLabel(pf + "PR", p.t2, (bandA + bandB) / 2.0, profit ? InpColorTP : InpColorSL, prTxt);
+         ObjectSetInteger(0, pf + "PR", OBJPROP_ANCHOR, ANCHOR_RIGHT_LOWER);
+         ObjectMove(0, pf + "PR", 0, p.t2, (bandA + bandB) / 2.0);
+        }
      }
    ObjectMove(0, pf + "LE", 0, p.t1, p.entry);
    ObjectMove(0, pf + "LT", 0, p.t1, p.tp);
@@ -291,11 +423,12 @@ int CreatePos(const datetime t, const double price, const int dir)
       return(0);
      }
    LSP_Pos p;
-   p.id    = g_nextId++;
-   p.dir   = dir;
-   p.t1    = t;
-   p.t2    = (datetime)((long)t + (long)InpBoxBars * PeriodSeconds());
-   p.entry = price;
+   p.id     = g_nextId++;
+   p.dir    = dir;
+   p.t1     = t;
+   p.t2     = (datetime)((long)t + (long)InpBoxBars * PeriodSeconds());
+   p.entry  = price;
+   p.result = 0;
    double dist = InpDefaultDistPoints * _Point;
    double rr   = MathMax(0.1, InpDefaultRR);
    p.tp    = price + dir * dist;
@@ -324,7 +457,10 @@ void DeletePos(const int id)
    for(int i = 0; i < ArraySize(g_pos); i++)
       if(g_pos[i].id == id)
         {
+         if(g_pos[i].result > 0 && g_wins > 0)   g_wins--;
+         if(g_pos[i].result < 0 && g_losses > 0) g_losses--;
          ArrayRemove(g_pos, i, 1);
+         UpdateStats();
          break;
         }
    ChartRedraw();
@@ -335,10 +471,13 @@ void ClearAll()
    g_selId   = 0;
    g_selTail = "";
    g_dragId  = 0;
+   g_wins    = 0;
+   g_losses  = 0;
    HidePanel();
    for(int i = ArraySize(g_pos) - 1; i >= 0; i--)
       ObjectsDeleteAll(0, Pfx(g_pos[i].id), -1, -1);
    ArrayResize(g_pos, 0);
+   UpdateStats();
    ChartRedraw();
   }
 
@@ -835,6 +974,7 @@ int OnInit()
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
    IndicatorSetString(INDICATOR_SHORTNAME, "LongShortPosition");
    UpdateButtons();
+   UpdateStats();
    return(INIT_SUCCEEDED);
   }
 
@@ -851,6 +991,7 @@ int OnCalculate(const int rates_total, const int prev_calculated,
                 const double &low[], const double &close[], const long &tick_volume[],
                 const long &volume[], const int &spread[])
   {
+   UpdateProgressAll();
    return(rates_total);
   }
 

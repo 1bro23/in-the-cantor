@@ -25,6 +25,7 @@ input int    InpMaxPositions      = 20;     // Max simultaneous positions
 input group "=== Candle snapping (while drawing) ==="
 input bool   InpSnapCandle        = true;   // Snap drawing to nearest candle (hold Ctrl to disable)
 input int    InpSnapDistPoints    = 150;    // Max price snap distance (points)
+input int    InpSnapBars          = 15;     // Neighbour candles to search around cursor (5-15 typical)
 
 input group "=== Keyboard adjust (after clicking a line) ==="
 input int    InpStepPoints        = 10;     // Fallback step when no candle OHLC found (points)
@@ -310,13 +311,20 @@ void UpdateStats()
                 ? StringFormat("Closed: %dW %dL  (%.0f%% win rate)", g_wins, g_losses, (double)g_wins / tot * 100.0)
                 : "Closed: 0W 0L";
    ObjectSetString(0, nm, OBJPROP_TEXT, txt);
+   //--- mirror into the indicator caption (always visible top-left) in case
+   //    the label lands outside the visible area
+   string cap = (tot > 0)
+                ? StringFormat("LongShortPosition | %dW %dL (%.0f%%)", g_wins, g_losses, (double)g_wins / tot * 100.0)
+                : "LongShortPosition";
+   IndicatorSetString(INDICATOR_SHORTNAME, cap);
    ChartRedraw();
   }
 
 //+------------------------------------------------------------------+
-//| Snap a chart point to the nearest candle (time -> bar open,      |
-//| price -> nearest of O/H/L/C within InpSnapDistPoints).            |
-//| ctrlDown disables snapping.                                       |
+//| Snap a chart point to the nearest candle: searches OHLC of the   |
+//| cursor bar and up to InpSnapBars neighbour bars on both sides;   |
+//| snaps price to that OHLC and time to the owning bar's open.      |
+//| ctrlDown disables snapping.                                      |
 //+------------------------------------------------------------------+
 void SnapCandle(const datetime t, const double pr, const bool ctrlDown,
                 datetime &ts, double &ps)
@@ -328,30 +336,41 @@ void SnapCandle(const datetime t, const double pr, const bool ctrlDown,
    int bar = iBarShift(_Symbol, _Period, t);
    if(bar < 0)
       return;
-   //--- time: snap to that bar's open
-   datetime bt = iTime(_Symbol, _Period, bar);
-   if(bt != 0 && MathAbs((double)(t - bt)) <= PeriodSeconds() / 2.0)
-      ts = bt;
-   //--- price: nearest OHLC of the bar
-   double cand[4];
-   cand[0] = iClose(_Symbol, _Period, bar);
-   cand[1] = iOpen(_Symbol,  _Period, bar);
-   cand[2] = iHigh(_Symbol,  _Period, bar);
-   cand[3] = iLow(_Symbol,   _Period, bar);
-   double best = pr, bestD = DBL_MAX;
-   for(int i = 0; i < 4; i++)
+   int n      = (int)MathMax(1, InpSnapBars);
+   int maxBar = iBars(_Symbol, _Period) - 1;
+   int bFrom  = MathMax(0, bar - n);
+   int bTo    = MathMin(maxBar, bar + n);
+
+   double best  = pr;
+   double bestD = DBL_MAX;
+   int    bestBar = bar;
+   for(int b = bFrom; b <= bTo; b++)
      {
-      if(cand[i] == 0 || cand[i] == EMPTY_VALUE)
-         continue;
-      double d = MathAbs(pr - cand[i]);
-      if(d < bestD)
+      double cand[4];
+      cand[0] = iClose(_Symbol, _Period, b);
+      cand[1] = iOpen(_Symbol,  _Period, b);
+      cand[2] = iHigh(_Symbol,  _Period, b);
+      cand[3] = iLow(_Symbol,   _Period, b);
+      for(int k = 0; k < 4; k++)
         {
-         bestD = d;
-         best  = cand[i];
+         if(cand[k] == 0 || cand[k] == EMPTY_VALUE)
+            continue;
+         double d = MathAbs(pr - cand[k]);
+         if(d < bestD)
+           {
+            bestD   = d;
+            best    = cand[k];
+            bestBar = b;
+           }
         }
      }
    if(bestD <= InpSnapDistPoints * _Point)
+     {
       ps = best;
+      datetime bt = iTime(_Symbol, _Period, bestBar);
+      if(bt != 0)
+         ts = bt;   // time snaps to the candle whose price we took
+     }
   }
 void MakeLine(const string nm, const datetime ta, const double pa,
               const datetime tb, const double pb, const bool sel)
@@ -1069,6 +1088,61 @@ void HandleChartClick(const int mx, const int my)
   }
 
 //+------------------------------------------------------------------+
+//| Rebuild positions from chart objects (survives TF switch/reload) |
+//+------------------------------------------------------------------+
+void RebuildFromChart()
+  {
+   long chartId = ChartID();
+   ArrayResize(g_pos, 0);
+   int total = ObjectsTotal(chartId, 0, -1);
+   for(int i = 0; i < total; i++)
+     {
+      string nm = ObjectName(chartId, i, 0, -1);
+      int id = IdFromName(nm);
+      if(id <= 0)
+         continue;
+      if(StringSubstr(nm, StringLen(nm) - 1) != "E")         // reconstruct from entry line
+         continue;
+      if((ENUM_OBJECT)ObjectGetInteger(chartId, nm, OBJPROP_TYPE) != OBJ_TREND)
+         continue;
+      string pf = Pfx(id);
+      if(ObjectFind(chartId, pf + "T") < 0 || ObjectFind(chartId, pf + "S") < 0)
+         continue;
+
+      LSP_Pos p;
+      p.id     = id;
+      p.t1     = (datetime)ObjectGetInteger(chartId, nm, OBJPROP_TIME, 0);
+      p.t2     = (datetime)ObjectGetInteger(chartId, nm, OBJPROP_TIME, 1);
+      p.entry  = ObjectGetDouble(chartId, nm, OBJPROP_PRICE, 0);
+      p.tp     = ObjectGetDouble(chartId, pf + "T", OBJPROP_PRICE, 0);
+      p.sl     = ObjectGetDouble(chartId, pf + "S", OBJPROP_PRICE, 0);
+      p.dir    = (p.tp >= p.entry) ? 1 : -1;
+      p.result = 0;
+      string le = ObjectGetString(chartId, pf + "LE", OBJPROP_TEXT);
+      if(StringFind(le, "WON") >= 0)
+         p.result = 1;
+      else
+         if(StringFind(le, "LOST") >= 0)
+            p.result = -1;
+
+      int n = ArraySize(g_pos);
+      ArrayResize(g_pos, n + 1);
+      g_pos[n] = p;
+      if(id >= g_nextId)
+         g_nextId = id + 1;
+     }
+
+   //--- re-sync all objects for the new timeframe, backcount open positions
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].result == 0)
+         ResolvePosition(i);
+      UpdatePos(g_pos[i], true);
+     }
+   ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
 //| Init / Deinit                                                    |
 //+------------------------------------------------------------------+
 int OnInit()
@@ -1081,6 +1155,7 @@ int OnInit()
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
    IndicatorSetString(INDICATOR_SHORTNAME, "LongShortPosition");
    LoadStats();
+   RebuildFromChart();
    UpdateButtons();
    UpdateStats();
    return(INIT_SUCCEEDED);
@@ -1089,6 +1164,13 @@ int OnInit()
 void OnDeinit(const int reason)
   {
    ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   //--- on timeframe / input changes the indicator is re-initialized:
+   //    keep the drawings, RebuildFromChart() re-adopts them in OnInit
+   if(reason == REASON_CHARTCHANGE || reason == REASON_PARAMETERS || reason == REASON_ACCOUNT)
+     {
+      ChartRedraw();
+      return;
+     }
    ObjectsDeleteAll(0, "LSP_",  -1, -1);
    ObjectsDeleteAll(0, "LSPB_", -1, -1);
    ChartRedraw();
@@ -1347,6 +1429,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          if(lparam == 34)      { AdjustSelected(-(double)InpStepBigPoints * _Point); return; } // PageDown
          if(lparam == 37)      { MoveBoxHorizontal(-1); return; }     // Left: shift box one bar left
          if(lparam == 39)      { MoveBoxHorizontal(+1); return; }     // Right: shift box one bar right
+         if(lparam == 13)      { ShowPanel(g_selId); return; }        // Enter: open SL/RR panel
          return;
         }
       return;

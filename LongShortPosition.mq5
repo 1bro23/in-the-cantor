@@ -53,6 +53,7 @@ struct LSP_Pos
    double            entry, tp, sl;
    int               result;   // 0 open, +1 win (TP hit), -1 loss (SL hit)
    double            prevLp;   // last price seen for edge-triggered crossing
+   string            sig;      // registered stats signature (idempotent count)
   };
 
 LSP_Pos  g_pos[];
@@ -76,6 +77,7 @@ int      g_losses        = 0;
 datetime g_mouseT      = 0;        // latest mouse position (for drag snapping)
 double   g_mouseP      = 0;
 bool     g_mouseValid  = false;
+string   g_counted[];              // signatures of already-counted positions
 
 const string BTN_LONG  = "LSPB_LONG";
 const string BTN_SHORT = "LSPB_SHORT";
@@ -170,7 +172,42 @@ void ComputeProgress(const LSP_Pos &p, const double lp,
 
 //+------------------------------------------------------------------+
 //| Per-symbol persistent stats (MQL5\Files\LSP_stats_<SYMBOL>.csv)  |
+//| line 1: wins,losses  following: signature of every counted box   |
 //+------------------------------------------------------------------+
+string SignatureOf(const LSP_Pos &p)
+  {
+   return(StringFormat("%I64d_%d_%s_%s_%s", (long)p.t1, p.dir,
+          DoubleToString(p.entry, _Digits), DoubleToString(p.tp, _Digits),
+          DoubleToString(p.sl, _Digits)));
+  }
+
+bool HasSig(const string sig)
+  {
+   for(int i = 0; i < ArraySize(g_counted); i++)
+      if(g_counted[i] == sig)
+         return(true);
+   return(false);
+  }
+
+void AddSig(const string sig)
+  {
+   if(ArraySize(g_counted) >= 5000 || HasSig(sig))
+      return;
+   int n = ArraySize(g_counted);
+   ArrayResize(g_counted, n + 1);
+   g_counted[n] = sig;
+  }
+
+void RemoveSig(const string sig)
+  {
+   for(int i = 0; i < ArraySize(g_counted); i++)
+      if(g_counted[i] == sig)
+        {
+         ArrayRemove(g_counted, i, 1);
+         return;
+        }
+  }
+
 string StatsFileName()
   {
    return("LSP_stats_" + _Symbol + ".csv");
@@ -180,13 +217,24 @@ void LoadStats()
   {
    g_wins = 0;
    g_losses = 0;
+   ArrayResize(g_counted, 0);
    if(!FileIsExist(StatsFileName()))
       return;
    int h = FileOpen(StatsFileName(), FILE_READ | FILE_CSV | FILE_ANSI, ',');
    if(h == INVALID_HANDLE)
       return;
-   g_wins   = (int)FileReadInteger(h);
-   g_losses = (int)FileReadInteger(h);
+   g_wins   = (int)StringToInteger(FileReadString(h));
+   g_losses = (int)StringToInteger(FileReadString(h));
+   while(!FileIsEnding(h))
+     {
+      string s = FileReadString(h);
+      if(StringLen(s) > 0)
+        {
+         int n = ArraySize(g_counted);
+         ArrayResize(g_counted, n + 1);
+         g_counted[n] = s;
+        }
+     }
    FileClose(h);
   }
 
@@ -200,26 +248,43 @@ void SaveStats()
      }
    FileWriteInteger(h, g_wins);
    FileWriteInteger(h, g_losses);
+   for(int i = 0; i < ArraySize(g_counted); i++)
+      FileWriteString(h, g_counted[i]);
    FileClose(h);
   }
 
 //+------------------------------------------------------------------+
-//| Assign result to a position (updates counters + persists)        |
+//| Assign result to a position (dedup by signature + persists)      |
 //+------------------------------------------------------------------+
 void SetResult(const int i, const int res)
   {
-   int old = g_pos[i].result;
-   if(old > 0 && g_wins > 0)
-      g_wins--;
-   else
-      if(old < 0 && g_losses > 0)
-         g_losses--;
+   if(res == 0)   // reset (re-evaluation after an edit)
+     {
+      string oldSig = SignatureOf(g_pos[i]);
+      if(g_pos[i].result > 0 && g_wins > 0)
+         g_wins--;
+      else
+         if(g_pos[i].result < 0 && g_losses > 0)
+            g_losses--;
+      RemoveSig(oldSig);
+      g_pos[i].result = 0;
+      UpdateStats();
+      SaveStats();
+      return;
+     }
+
    g_pos[i].result = res;
+   string sig = SignatureOf(g_pos[i]);
+   if(HasSig(sig))
+     {
+      UpdateStats();          // already counted (other chart/session)
+      return;
+     }
+   AddSig(sig);
    if(res > 0)
       g_wins++;
    else
-      if(res < 0)
-         g_losses++;
+      g_losses++;
    UpdateStats();
    SaveStats();
   }
@@ -659,11 +724,9 @@ void DeletePos(const int id)
    for(int i = 0; i < ArraySize(g_pos); i++)
       if(g_pos[i].id == id)
         {
-         if(g_pos[i].result > 0 && g_wins > 0)   g_wins--;
-         if(g_pos[i].result < 0 && g_losses > 0) g_losses--;
+         if(g_pos[i].result != 0)
+            SetResult(i, 0);          // un-count + remove signature
          ArrayRemove(g_pos, i, 1);
-         UpdateStats();
-         SaveStats();
          break;
         }
    ChartRedraw();
@@ -676,6 +739,7 @@ void ClearAll()
    g_dragId  = 0;
    g_wins    = 0;
    g_losses  = 0;
+   ArrayResize(g_counted, 0);
    HidePanel();
    for(int i = ArraySize(g_pos) - 1; i >= 0; i--)
       ObjectsDeleteAll(0, Pfx(g_pos[i].id), -1, -1);
@@ -1229,9 +1293,9 @@ void RebuildFromChart()
       else
          if(StringFind(le, "LOST") >= 0)
             p.result = -1;
-      //--- adopted boxes must not retro-count on the next tick: start the
-      //    edge-trigger from the CURRENT price
-      p.prevLp = LastPrice();
+      //--- adopted boxes are never live-counted (they belong to earlier
+      //    sessions); they only resolve if the user explicitly edits them
+      p.prevLp = 0;
 
       int n = ArraySize(g_pos);
       ArrayResize(g_pos, n + 1);

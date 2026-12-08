@@ -155,6 +155,109 @@ void ComputeProgress(const LSP_Pos &p, const double lp,
   }
 
 //+------------------------------------------------------------------+
+//| Per-symbol persistent stats (MQL5\Files\LSP_stats_<SYMBOL>.csv)  |
+//+------------------------------------------------------------------+
+string StatsFileName()
+  {
+   return("LSP_stats_" + _Symbol + ".csv");
+  }
+
+void LoadStats()
+  {
+   g_wins = 0;
+   g_losses = 0;
+   if(!FileIsExist(StatsFileName()))
+      return;
+   int h = FileOpen(StatsFileName(), FILE_READ | FILE_CSV | FILE_ANSI, ',');
+   if(h == INVALID_HANDLE)
+      return;
+   g_wins   = (int)FileReadInteger(h);
+   g_losses = (int)FileReadInteger(h);
+   FileClose(h);
+  }
+
+void SaveStats()
+  {
+   int h = FileOpen(StatsFileName(), FILE_WRITE | FILE_CSV | FILE_ANSI, ',');
+   if(h == INVALID_HANDLE)
+     {
+      Print("LongShortPosition: cannot write stats file ", StatsFileName());
+      return;
+     }
+   FileWriteInteger(h, g_wins);
+   FileWriteInteger(h, g_losses);
+   FileClose(h);
+  }
+
+//+------------------------------------------------------------------+
+//| Assign result to a position (updates counters + persists)        |
+//+------------------------------------------------------------------+
+void SetResult(const int i, const int res)
+  {
+   int old = g_pos[i].result;
+   if(old > 0 && g_wins > 0)
+      g_wins--;
+   else
+      if(old < 0 && g_losses > 0)
+         g_losses--;
+   g_pos[i].result = res;
+   if(res > 0)
+      g_wins++;
+   else
+      if(res < 0)
+         g_losses++;
+   UpdateStats();
+   SaveStats();
+  }
+
+//+------------------------------------------------------------------+
+//| Resolve outcome from bar history, entry time -> now.             |
+//| A box drawn on past candles counts as soon as TP/SL was touched. |
+//| Same-bar double-touch heuristic: bar open side of the midpoint   |
+//| decides which level was hit first.                               |
+//+------------------------------------------------------------------+
+void ResolvePosition(const int i)
+  {
+   LSP_Pos p = g_pos[i];
+   if(p.result != 0)
+      SetResult(i, 0);                 // re-evaluate after edits
+   if(p.tp == p.sl)
+      return;
+
+   int startBar = iBarShift(_Symbol, _Period, (datetime)p.t1);
+   if(startBar < 0)
+      startBar = iBars(_Symbol, _Period) - 1;
+
+   for(int b = startBar; b >= 0; b--)
+     {
+      double hi = iHigh(_Symbol, _Period, b);
+      double lo = iLow(_Symbol, _Period, b);
+      double op = iOpen(_Symbol, _Period, b);
+      if(hi == 0 || hi == EMPTY_VALUE)
+         continue;
+      bool hitT = (p.dir > 0) ? (hi >= p.tp) : (lo <= p.tp);
+      bool hitS = (p.dir > 0) ? (lo <= p.sl) : (hi >= p.sl);
+      if(hitT && hitS)
+        {
+         double mid = (p.tp + p.sl) / 2.0;
+         bool firstT = (p.dir > 0) ? (op > mid) : (op < mid);
+         SetResult(i, firstT ? 1 : -1);
+         return;
+        }
+      if(hitT)
+        {
+         SetResult(i, 1);
+         return;
+        }
+      if(hitS)
+        {
+         SetResult(i, -1);
+         return;
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
 //| Per-tick: move progress bands, detect TP/SL hits, update stats   |
 //+------------------------------------------------------------------+
 void UpdateProgressAll()
@@ -176,11 +279,7 @@ void UpdateProgressAll()
          bool win  = (g_pos[i].dir > 0) ? (lp >= g_pos[i].tp) : (lp <= g_pos[i].tp);
          bool loss = (g_pos[i].dir > 0) ? (lp <= g_pos[i].sl) : (lp >= g_pos[i].sl);
          if(win || loss)
-           {
-            g_pos[i].result = win ? 1 : -1;
-            if(win) g_wins++; else g_losses++;
-            UpdateStats();
-           }
+            SetResult(i, win ? 1 : -1);
         }
       UpdatePos(g_pos[i], true);
      }
@@ -461,6 +560,7 @@ void DeletePos(const int id)
          if(g_pos[i].result < 0 && g_losses > 0) g_losses--;
          ArrayRemove(g_pos, i, 1);
          UpdateStats();
+         SaveStats();
          break;
         }
    ChartRedraw();
@@ -478,6 +578,7 @@ void ClearAll()
       ObjectsDeleteAll(0, Pfx(g_pos[i].id), -1, -1);
    ArrayResize(g_pos, 0);
    UpdateStats();
+   SaveStats();
    ChartRedraw();
   }
 
@@ -586,6 +687,7 @@ void HandleDrag(const string name)
                                : MathMax(newPrice, p.entry + _Point);
            }
       g_pos[i] = p;
+      ResolvePosition(i);
       bool full = TextDue();
       if(!full)
          g_textPending = p.id;
@@ -706,6 +808,7 @@ void ApplyPanel()
       p.sl = p.entry - p.dir * slDist;
       p.tp = p.entry + p.dir * slDist * rr;
       g_pos[i] = p;
+      ResolvePosition(i);
       UpdatePos(g_pos[i], true);
       SelectPos(p.id, "S");
       ChartRedraw();
@@ -779,6 +882,7 @@ void AdjustSelected(const double dPrice)
               }
            }
       g_pos[i] = p;
+      ResolvePosition(i);
       UpdatePos(g_pos[i], true);
       ChartRedraw();
       break;
@@ -863,6 +967,7 @@ void SnapSelectedToCandle(const int dir)
            {
             p.tp = best;
             g_pos[i] = p;
+            ResolvePosition(i);
             UpdatePos(g_pos[i], true);
             ChartRedraw();
            }
@@ -874,6 +979,7 @@ void SnapSelectedToCandle(const int dir)
             p.sl = best;
             p.tp = p.entry + p.dir * MathAbs(best - p.entry) * rr;
             g_pos[i] = p;
+            ResolvePosition(i);
             UpdatePos(g_pos[i], true);
             ChartRedraw();
            }
@@ -908,6 +1014,7 @@ void MoveBoxHorizontal(const int dir)
       p.t1 = nt;                           // middle/entry line now sits on candle open
       p.t2 = (datetime)((long)nt + w);
       g_pos[i] = p;
+      ResolvePosition(i);
       UpdatePos(g_pos[i], true);
       ChartRedraw();
       return;
@@ -973,6 +1080,7 @@ int OnInit()
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
    ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
    IndicatorSetString(INDICATOR_SHORTNAME, "LongShortPosition");
+   LoadStats();
    UpdateButtons();
    UpdateStats();
    return(INIT_SUCCEEDED);
@@ -1078,7 +1186,17 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       int      sc = 0;
       if(ChartXYToTimePrice(0, (int)lparam, (int)dparam, sc, t, pr) && pr > 0)
         {
-         CreatePos(t, pr, g_mode);
+         int nid = CreatePos(t, pr, g_mode);
+         if(nid > 0 && ArraySize(g_pos) > 0)
+           {
+            for(int i = 0; i < ArraySize(g_pos); i++)
+               if(g_pos[i].id == nid)
+                 {
+                  ResolvePosition(i);
+                  UpdatePos(g_pos[i], true);
+                  break;
+                 }
+           }
          g_mode = 0;
          UpdateButtons();
         }
@@ -1122,10 +1240,11 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
         {
          if(!down)
            {
-            //--- release: finish drawing, refresh label texts once
+            //--- release: finish drawing, resolve past outcome, refresh texts
             for(int i = 0; i < ArraySize(g_pos); i++)
                if(g_pos[i].id == g_dragId)
                  {
+                  ResolvePosition(i);
                   UpdatePos(g_pos[i], true);
                   break;
                  }

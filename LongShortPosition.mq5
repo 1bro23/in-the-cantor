@@ -220,11 +220,19 @@ void LoadStats()
    ArrayResize(g_counted, 0);
    if(!FileIsExist(StatsFileName()))
       return;
-   int h = FileOpen(StatsFileName(), FILE_READ | FILE_CSV | FILE_ANSI, ',');
+   //--- plain text: line 1 = "wins,losses", following lines = signatures
+   //    (FileWriteInteger concatenates digits without separators, so we
+   //     must write/read whole lines as text)
+   int h = FileOpen(StatsFileName(), FILE_READ | FILE_TXT | FILE_ANSI);
    if(h == INVALID_HANDLE)
       return;
-   g_wins   = (int)StringToInteger(FileReadString(h));
-   g_losses = (int)StringToInteger(FileReadString(h));
+   string line = FileReadString(h);
+   string parts[];
+   if(StringSplit(line, ',', parts) >= 2)
+     {
+      g_wins   = (int)StringToInteger(parts[0]);
+      g_losses = (int)StringToInteger(parts[1]);
+     }
    while(!FileIsEnding(h))
      {
       string s = FileReadString(h);
@@ -240,16 +248,15 @@ void LoadStats()
 
 void SaveStats()
   {
-   int h = FileOpen(StatsFileName(), FILE_WRITE | FILE_CSV | FILE_ANSI, ',');
+   int h = FileOpen(StatsFileName(), FILE_WRITE | FILE_TXT | FILE_ANSI);
    if(h == INVALID_HANDLE)
      {
       Print("LongShortPosition: cannot write stats file ", StatsFileName());
       return;
      }
-   FileWriteInteger(h, g_wins);
-   FileWriteInteger(h, g_losses);
+   FileWriteString(h, StringFormat("%d,%d\n", g_wins, g_losses));
    for(int i = 0; i < ArraySize(g_counted); i++)
-      FileWriteString(h, g_counted[i]);
+      FileWriteString(h, g_counted[i] + "\n");
    FileClose(h);
   }
 

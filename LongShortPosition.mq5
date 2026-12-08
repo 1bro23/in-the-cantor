@@ -72,6 +72,9 @@ int      g_lastClickX    = 0;
 int      g_lastClickY    = 0;
 int      g_wins          = 0;      // session statistics
 int      g_losses        = 0;
+datetime g_mouseT      = 0;        // latest mouse position (for drag snapping)
+double   g_mouseP      = 0;
+bool     g_mouseValid  = false;
 
 const string BTN_LONG  = "LSPB_LONG";
 const string BTN_SHORT = "LSPB_SHORT";
@@ -359,29 +362,15 @@ void UpdateStats()
   }
 
 //+------------------------------------------------------------------+
-//| Snap a chart point to the nearest candle: searches OHLC of the   |
-//| cursor bar and up to InpSnapBars neighbour bars on both sides;   |
-//| snaps price to that OHLC and time to the owning bar's open.      |
-//| ctrlDown disables snapping.                                      |
+//| Nearest OHLC among bars bFrom..bTo to price pr                   |
 //+------------------------------------------------------------------+
-void SnapCandle(const datetime t, const double pr, const bool ctrlDown,
-                datetime &ts, double &ps)
+bool FindNearestOhlc(const int bFrom, const int bTo, const double pr,
+                     double &bestD, double &best, int &bestBar)
   {
-   ts = t;
-   ps = pr;
-   if(!InpSnapCandle || ctrlDown)
-      return;
-   int bar = iBarShift(_Symbol, _Period, t);
-   if(bar < 0)
-      return;
-   int n      = (int)MathMax(1, InpSnapBars);
-   int maxBar = iBars(_Symbol, _Period) - 1;
-   int bFrom  = MathMax(0, bar - n);
-   int bTo    = MathMin(maxBar, bar + n);
-
-   double best  = pr;
-   double bestD = DBL_MAX;
-   int    bestBar = bar;
+   bestD = DBL_MAX;
+   best  = pr;
+   bestBar = bFrom;
+   bool found = false;
    for(int b = bFrom; b <= bTo; b++)
      {
       double cand[4];
@@ -399,15 +388,54 @@ void SnapCandle(const datetime t, const double pr, const bool ctrlDown,
             bestD   = d;
             best    = cand[k];
             bestBar = b;
+            found   = true;
            }
         }
      }
-   if(bestD <= InpSnapDistPoints * _Point)
+   return(found);
+  }
+
+//+------------------------------------------------------------------+
+//| Snap a chart point to the nearest candle: searches OHLC of the   |
+//| cursor bar and up to InpSnapBars neighbour bars on both sides;   |
+//| snaps price to that OHLC and time to the owning bar's open.      |
+//| preferOwn: try the cursor candle first (start-of-draw), fall     |
+//| back to neighbours only if nothing close is on it.               |
+//| ctrlDown disables snapping.                                      |
+//+------------------------------------------------------------------+
+void SnapCandle(const datetime t, const double pr, const bool ctrlDown,
+                const bool preferOwn, datetime &ts, double &ps)
+  {
+   ts = t;
+   ps = pr;
+   if(!InpSnapCandle || ctrlDown)
+      return;
+   int bar = iBarShift(_Symbol, _Period, t);
+   if(bar < 0)
+      return;
+   double thr = InpSnapDistPoints * _Point;
+
+   double bd; double bp; int bb;
+   if(preferOwn)
      {
-      ps = best;
-      datetime bt = iTime(_Symbol, _Period, bestBar);
+      if(FindNearestOhlc(bar, bar, pr, bd, bp, bb) && bd <= thr)
+        {
+         ps = bp;
+         datetime bt0 = iTime(_Symbol, _Period, bar);
+         if(bt0 != 0)
+            ts = bt0;
+         return;
+        }
+     }
+   int n = (int)MathMax(1, InpSnapBars);
+   int bFrom = MathMax(0, bar - n);
+   int bTo   = MathMin(iBars(_Symbol, _Period) - 1, bar + n);
+   if(FindNearestOhlc(bFrom, bTo, pr, bd, bp, bb) && bd <= thr)
+     {
+      ps = bp;
+      datetime bt = iTime(_Symbol, _Period, bb);
       if(bt != 0)
-         ts = bt;   // time snaps to the candle whose price we took
+         ts = bt;
      }
   }
 void MakeLine(const string nm, const datetime ta, const double pa,
@@ -721,6 +749,23 @@ void HandleDrag(const string name)
       double newPrice = ObjectGetDouble(0, name, OBJPROP_PRICE, 0);
       datetime newT1  = (datetime)ObjectGetInteger(0, name, OBJPROP_TIME, 0);
       datetime newT2  = (datetime)ObjectGetInteger(0, name, OBJPROP_TIME, 1);
+      //--- snap the dragged line to a neighbour candle OHLC (around the mouse)
+      if(InpSnapCandle && !g_ctrlDown)
+        {
+         int cbar = g_mouseValid ? iBarShift(_Symbol, _Period, g_mouseT)
+                                 : iBarShift(_Symbol, _Period, (datetime)newT1);
+         if(cbar >= 0)
+           {
+            int n     = (int)MathMax(1, InpSnapBars);
+            int bFrom = MathMax(0, cbar - n);
+            int bTo   = MathMin(iBars(_Symbol, _Period) - 1, cbar + n);
+            double bd, bp;
+            int    bb;
+            if(FindNearestOhlc(bFrom, bTo, newPrice, bd, bp, bb) &&
+               bd <= InpSnapDistPoints * _Point)
+               newPrice = bp;
+           }
+        }
       p.t1 = newT1;
       p.t2 = newT2;
       if(tail == "E")
@@ -979,6 +1024,10 @@ void SnapSelectedToCandle(const int dir)
          bFirst = 0;
       if(bLast < 0)
          bLast = iBars(_Symbol, _Period) - 1;
+      //--- extend the search beyond the box into neighbouring candles
+      int nSn   = (int)MathMax(1, InpSnapBars);
+      bFirst = MathMax(0, bFirst - nSn);
+      bLast  = MathMin(iBars(_Symbol, _Period) - 1, bLast + nSn);
 
       double best = 0;
       bool   found = false;
@@ -1306,7 +1355,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       int      sc = 0;
       if(ChartXYToTimePrice(0, (int)lparam, (int)dparam, sc, t, pr) && pr > 0)
         {
-         int nid = CreatePos(t, pr, g_mode);
+         datetime ts;
+         double   ps;
+         SnapCandle(t, pr, g_ctrlDown, true, ts, ps);
+         int nid = CreatePos(ts, ps, g_mode);
          if(nid > 0 && ArraySize(g_pos) > 0)
            {
             for(int i = 0; i < ArraySize(g_pos); i++)
@@ -1332,6 +1384,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       double   pr = 0;
       int      sc = 0;
       bool  okPos = ChartXYToTimePrice(0, (int)lparam, (int)dparam, sc, t, pr) && pr > 0;
+      if(okPos)
+        {
+         g_mouseT = t;
+         g_mouseP = pr;
+         g_mouseValid = true;
+        }
 
       //--- true double-click (bit 2 = double click flag arrives with the press)
       if(down && (flags & 2) != 0 && g_mode == 0 && g_dragId == 0 &&
@@ -1340,20 +1398,16 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
       //--- snap to nearest candle OHLC / bar open; hold Ctrl to disable
       bool ctrl = g_ctrlDown || (flags & 16) != 0 || (flags & 8) != 0;
-      if(okPos)
-        {
-         datetime ts;
-         double   ps;
-         SnapCandle(t, pr, ctrl, ts, ps);
-         t = ts;
-         pr = ps;
-        }
 
       if(g_mode != 0 && g_dragId == 0 && down && okPos &&
          !InButtonArea((int)lparam, (int)dparam))
         {
-         //--- mouse pressed on the chart with an armed mode: start preview
-         g_dragId = CreatePos(t, pr, g_mode);
+         //--- mouse pressed on the chart with an armed mode: start preview;
+         //     prefer the candle under the cursor so the start matches the click
+         datetime ts;
+         double   ps;
+         SnapCandle(t, pr, ctrl, true, ts, ps);
+         g_dragId = CreatePos(ts, ps, g_mode);
          return;
         }
       if(g_dragId > 0)
@@ -1375,6 +1429,14 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
            }
          if(!okPos)
             return;
+         //--- snap live position (full neighbour search while shaping)
+         {
+          datetime ts;
+          double   ps;
+          SnapCandle(t, pr, ctrl, false, ts, ps);
+          t = ts;
+          pr = ps;
+         }
          //--- live-reshape the preview: y sets SL (risk side), x sets box width,
          //--- TP follows from InpDefaultRR
          for(int i = 0; i < ArraySize(g_pos); i++)

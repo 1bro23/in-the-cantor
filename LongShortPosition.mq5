@@ -212,6 +212,36 @@ void SetResult(const int i, const int res)
   }
 
 //+------------------------------------------------------------------+
+//| Align box end (t2) to the bar where TP/SL was hit (for resolved  |
+//| positions); open positions keep the default width                |
+//+------------------------------------------------------------------+
+void AlignEndToHit(const int i)
+  {
+   LSP_Pos p = g_pos[i];
+   if(p.result == 0)
+      return;
+   int startBar = iBarShift(_Symbol, _Period, (datetime)p.t1);
+   if(startBar < 0)
+      startBar = iBars(_Symbol, _Period) - 1;
+   for(int b = startBar; b >= 0; b--)
+     {
+      bool winHit  = (p.dir > 0) ? (iHigh(_Symbol, _Period, b) >= p.tp) : (iLow(_Symbol, _Period, b) <= p.tp);
+      bool lossHit = (p.dir > 0) ? (iLow(_Symbol, _Period, b) <= p.sl)  : (iHigh(_Symbol, _Period, b) >= p.sl);
+      bool hit     = (p.result > 0) ? winHit : lossHit;
+      if(hit)
+        {
+         datetime bt = iTime(_Symbol, _Period, b);
+         if(bt != 0)
+           {
+            p.t2 = (datetime)((long)bt + PeriodSeconds());   // box ends just past the hit candle
+            g_pos[i] = p;
+           }
+         return;
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
 //| Resolve outcome from bar history, entry time -> now.             |
 //| A box drawn on past candles counts as soon as TP/SL was touched. |
 //| Same-bar double-touch heuristic: bar open side of the midpoint   |
@@ -242,16 +272,19 @@ void ResolvePosition(const int i)
         {
          double mid = (p.tp + p.sl) / 2.0;
          bool firstT = (p.dir > 0) ? (op > mid) : (op < mid);
+         g_pos[i].t2 = (datetime)((long)iTime(_Symbol, _Period, b) + PeriodSeconds());
          SetResult(i, firstT ? 1 : -1);
          return;
         }
       if(hitT)
         {
+         g_pos[i].t2 = (datetime)((long)iTime(_Symbol, _Period, b) + PeriodSeconds());
          SetResult(i, 1);
          return;
         }
       if(hitS)
         {
+         g_pos[i].t2 = (datetime)((long)iTime(_Symbol, _Period, b) + PeriodSeconds());
          SetResult(i, -1);
          return;
         }
@@ -280,7 +313,12 @@ void UpdateProgressAll()
          bool win  = (g_pos[i].dir > 0) ? (lp >= g_pos[i].tp) : (lp <= g_pos[i].tp);
          bool loss = (g_pos[i].dir > 0) ? (lp <= g_pos[i].sl) : (lp >= g_pos[i].sl);
          if(win || loss)
+           {
+            datetime bt = iTime(_Symbol, _Period, 0);
+            if(bt != 0)
+               g_pos[i].t2 = (datetime)((long)bt + PeriodSeconds());  // end at hit bar
             SetResult(i, win ? 1 : -1);
+           }
         }
       UpdatePos(g_pos[i], true);
      }
@@ -1132,11 +1170,11 @@ void RebuildFromChart()
          g_nextId = id + 1;
      }
 
-   //--- re-sync all objects for the new timeframe, backcount open positions
+   //--- re-sync objects for the new timeframe; do NOT re-count adopted
+   //    positions (they were already counted in their original session)
    for(int i = 0; i < ArraySize(g_pos); i++)
      {
-      if(g_pos[i].result == 0)
-         ResolvePosition(i);
+      AlignEndToHit(i);
       UpdatePos(g_pos[i], true);
      }
    ChartRedraw();

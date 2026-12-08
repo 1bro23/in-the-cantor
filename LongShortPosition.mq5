@@ -1,0 +1,1103 @@
+//+------------------------------------------------------------------+
+//|                                             LongShortPosition.mq5|
+//|  TradingView-style long/short position tool for MT5:             |
+//|    - click LONG/SHORT button, then click on chart                |
+//|    - entry / TP / SL lines + transparent profit & risk boxes     |
+//|    - drag the lines to adjust; drag ENTRY moves the whole box    |
+//|    - shows pips, R:R and (optionally) position size for risk     |
+//|    - delete any line of a position to remove the whole group     |
+//+------------------------------------------------------------------+
+#property copyright "LongShortPosition"
+#property version   "1.00"
+#property indicator_chart_window
+#property indicator_buffers 0
+#property indicator_plots   0
+
+//+------------------------------------------------------------------+
+//| Inputs                                                           |
+//+------------------------------------------------------------------+
+input group "=== Creation defaults ==="
+input int    InpDefaultDistPoints = 300;    // Default TP distance from entry (points)
+input double InpDefaultRR         = 2.0;    // Default reward:risk (TP/SL ratio)
+input int    InpBoxBars           = 30;     // Box width (bars)
+input int    InpMaxPositions      = 20;     // Max simultaneous positions
+
+input group "=== Candle snapping (while drawing) ==="
+input bool   InpSnapCandle        = true;   // Snap drawing to nearest candle (hold Ctrl to disable)
+input int    InpSnapDistPoints    = 150;    // Max price snap distance (points)
+
+input group "=== Keyboard adjust (after clicking a line) ==="
+input int    InpStepPoints        = 10;     // Fallback step when no candle OHLC found (points)
+input int    InpStepBigPoints     = 100;    // PageUp/PageDown step (points)
+
+input group "=== Appearance ==="
+input color  InpColorEntry   = clrWhite;        // Entry line color
+input color  InpColorTP      = clrMediumSeaGreen; // TP line color
+input color  InpColorSL      = clrIndianRed;    // SL line color
+input int    InpLineWidth    = 2;               // Line width
+input int    InpFillTransp   = 80;              // Box fill transparency % (0..95)
+input int    InpFontSize     = 9;               // Label font size
+
+input group "=== Position sizing (optional) ==="
+input double InpRiskAmount   = 0;         // Money risked per trade, account currency (0 = hide lots)
+
+//+------------------------------------------------------------------+
+//| State                                                            |
+//+------------------------------------------------------------------+
+struct LSP_Pos
+  {
+   int               id;
+   int               dir;      // +1 long, -1 short
+   datetime          t1, t2;
+   double            entry, tp, sl;
+  };
+
+LSP_Pos  g_pos[];
+int      g_nextId = 1;
+int      g_mode   = 0;     // arming mode: 0 none, +1 long, -1 short
+int      g_dragId = 0;     // id of position currently being dragged into shape
+uint     g_lastTextMs   = 0;   // 30fps throttle for label-text rebuilds
+int      g_textPending  = 0;   // position whose text was skipped, needs refresh
+int      g_selId        = 0;   // selected position (keyboard adjust target)
+string   g_selTail      = "";  // which line: "E","T","S"
+bool     g_panelOpen    = false;
+int      g_panelId      = 0;
+uint     g_lastClickTick = 0;  // double-click detection
+string   g_lastClickObj  = "";
+bool     g_ctrlDown      = false;  // real Ctrl state from key events
+uint     g_lastClickMs   = 0;      // double-click on chart (pixel based)
+int      g_lastClickX    = 0;
+int      g_lastClickY    = 0;
+
+const string BTN_LONG  = "LSPB_LONG";
+const string BTN_SHORT = "LSPB_SHORT";
+const string BTN_CLEAR = "LSPB_CLEAR";
+
+//+------------------------------------------------------------------+
+//| Helpers                                                          |
+//+------------------------------------------------------------------+
+string Pfx(const int id)
+  {
+   return(StringFormat("LSP_%d_", id));
+  }
+
+int IdFromName(const string nm)
+  {
+   if(StringFind(nm, "LSP_") != 0)
+      return(-1);
+   int p2 = StringFind(nm, "_", 4);
+   if(p2 < 0)
+      return(-1);
+   return((int)StringToInteger(StringSubstr(nm, 4, p2 - 4)));
+  }
+
+//+------------------------------------------------------------------+
+//| 30fps throttle: allow full (text) refresh at most every 33 ms    |
+//+------------------------------------------------------------------+
+bool TextDue()
+  {
+   uint now = GetTickCount();
+   if((int)(now - g_lastTextMs) >= 33)
+     {
+      g_lastTextMs = now;
+      return(true);
+     }
+   return(false);
+  }
+
+color BlendColor(const color fg, const color bg, const double alpha)
+  {
+   int fr = (int)fg & 0xFF, fgn = ((int)fg >> 8) & 0xFF, fb = ((int)fg >> 16) & 0xFF;
+   int br = (int)bg & 0xFF, bgn = ((int)bg >> 8) & 0xFF, bb = ((int)bg >> 16) & 0xFF;
+   int r = (int)MathRound(br + (fr - br) * alpha);
+   int g = (int)MathRound(bgn + (fgn - bgn) * alpha);
+   int b = (int)MathRound(bb + (fb - bb) * alpha);
+   return((color)((r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)));
+  }
+
+//+------------------------------------------------------------------+
+//| Snap a chart point to the nearest candle (time -> bar open,      |
+//| price -> nearest of O/H/L/C within InpSnapDistPoints).            |
+//| ctrlDown disables snapping.                                       |
+//+------------------------------------------------------------------+
+void SnapCandle(const datetime t, const double pr, const bool ctrlDown,
+                datetime &ts, double &ps)
+  {
+   ts = t;
+   ps = pr;
+   if(!InpSnapCandle || ctrlDown)
+      return;
+   int bar = iBarShift(_Symbol, _Period, t);
+   if(bar < 0)
+      return;
+   //--- time: snap to that bar's open
+   datetime bt = iTime(_Symbol, _Period, bar);
+   if(bt != 0 && MathAbs((double)(t - bt)) <= PeriodSeconds() / 2.0)
+      ts = bt;
+   //--- price: nearest OHLC of the bar
+   double cand[4];
+   cand[0] = iClose(_Symbol, _Period, bar);
+   cand[1] = iOpen(_Symbol,  _Period, bar);
+   cand[2] = iHigh(_Symbol,  _Period, bar);
+   cand[3] = iLow(_Symbol,   _Period, bar);
+   double best = pr, bestD = DBL_MAX;
+   for(int i = 0; i < 4; i++)
+     {
+      if(cand[i] == 0 || cand[i] == EMPTY_VALUE)
+         continue;
+      double d = MathAbs(pr - cand[i]);
+      if(d < bestD)
+        {
+         bestD = d;
+         best  = cand[i];
+        }
+     }
+   if(bestD <= InpSnapDistPoints * _Point)
+      ps = best;
+  }
+void MakeLine(const string nm, const datetime ta, const double pa,
+              const datetime tb, const double pb, const bool sel)
+  {
+   if(ObjectFind(0, nm) < 0)
+      ObjectCreate(0, nm, OBJ_TREND, 0, ta, pa, tb, pb);
+   ObjectSetInteger(0, nm, OBJPROP_RAY_RIGHT, false);
+   ObjectSetInteger(0, nm, OBJPROP_RAY_LEFT, false);
+   ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, sel);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(0, nm, OBJPROP_STYLE, STYLE_SOLID);
+   ObjectSetInteger(0, nm, OBJPROP_BACK, false);
+  }
+
+void MakeRect(const string nm, const datetime ta, const double pa,
+              const datetime tb, const double pb, const color c)
+  {
+   if(ObjectFind(0, nm) < 0)
+      ObjectCreate(0, nm, OBJ_RECTANGLE, 0, ta, pa, tb, pb);
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, nm, OBJPROP_FILL, true);
+   ObjectSetInteger(0, nm, OBJPROP_BACK, true);
+   ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+  }
+
+void MakeLabel(const string nm, const datetime t, const double p,
+               const color c, const string txt)
+  {
+   if(ObjectFind(0, nm) < 0)
+      ObjectCreate(0, nm, OBJ_TEXT, 0, t, p);
+   ObjectSetString(0, nm, OBJPROP_TEXT, txt);
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, c);
+   ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, InpFontSize);
+   ObjectSetString(0, nm, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+   ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+  }
+
+//+------------------------------------------------------------------+
+//| Position sizing                                                  |
+//+------------------------------------------------------------------+
+double CalcLots(const LSP_Pos &p)
+  {
+   if(InpRiskAmount <= 0)
+      return(0);
+   double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickVal <= 0 || tickSize <= 0)
+      return(0);
+   double perPrice = tickVal / tickSize;               // money per 1.0 price move, 1 lot
+   double slDist   = MathAbs(p.entry - p.sl);
+   if(slDist <= 0)
+      return(0);
+   return(InpRiskAmount / (slDist * perPrice));
+  }
+
+//+------------------------------------------------------------------+
+//| Draw / update all objects of one position                        |
+//| full=false: move geometry only (fast path for live drag),        |
+//|             label texts are refreshed on the final full update   |
+//+------------------------------------------------------------------+
+void UpdatePos(LSP_Pos &p, const bool full = true)
+  {
+   string pf  = Pfx(p.id);
+   color  bg  = (color)ChartGetInteger(0, CHART_COLOR_BACKGROUND);
+   double a   = (100.0 - MathMax(0, MathMin(95, InpFillTransp))) / 100.0;
+   color  fillTP = BlendColor(InpColorTP, bg, a);
+   color  fillSL = BlendColor(InpColorSL, bg, a);
+
+   //--- boxes
+   MakeRect(pf + "PF", p.t1, p.entry, p.t2, p.tp, fillTP);
+   MakeRect(pf + "LF", p.t1, p.sl,    p.t2, p.entry, fillSL);
+   ObjectMove(0, pf + "PF", 0, p.t1, MathMax(p.entry, p.tp));
+   ObjectMove(0, pf + "PF", 1, p.t2, MathMin(p.entry, p.tp));
+   ObjectMove(0, pf + "LF", 0, p.t1, MathMax(p.entry, p.sl));
+   ObjectMove(0, pf + "LF", 1, p.t2, MathMin(p.entry, p.sl));
+
+   //--- lines
+   MakeLine(pf + "E", p.t1, p.entry, p.t2, p.entry, true);
+   MakeLine(pf + "T", p.t1, p.tp,    p.t2, p.tp,    true);
+   MakeLine(pf + "S", p.t1, p.sl,    p.t2, p.sl,    true);
+   ObjectMove(0, pf + "E", 0, p.t1, p.entry);
+   ObjectMove(0, pf + "E", 1, p.t2, p.entry);
+   ObjectMove(0, pf + "T", 0, p.t1, p.tp);
+   ObjectMove(0, pf + "T", 1, p.t2, p.tp);
+   ObjectMove(0, pf + "S", 0, p.t1, p.sl);
+   ObjectMove(0, pf + "S", 1, p.t2, p.sl);
+   ObjectSetInteger(0, pf + "E", OBJPROP_COLOR, InpColorEntry);
+   ObjectSetInteger(0, pf + "T", OBJPROP_COLOR, InpColorTP);
+   ObjectSetInteger(0, pf + "S", OBJPROP_COLOR, InpColorSL);
+   ObjectSetInteger(0, pf + "E", OBJPROP_WIDTH, InpLineWidth);
+   ObjectSetInteger(0, pf + "T", OBJPROP_WIDTH, InpLineWidth);
+   ObjectSetInteger(0, pf + "S", OBJPROP_WIDTH, InpLineWidth);
+   //--- keep keyboard-selection highlight
+   string hl = (p.id == g_selId) ? g_selTail : "";
+   if(hl == "E") ObjectSetInteger(0, pf + "E", OBJPROP_WIDTH, InpLineWidth + 2);
+   if(hl == "T") ObjectSetInteger(0, pf + "T", OBJPROP_WIDTH, InpLineWidth + 2);
+   if(hl == "S") ObjectSetInteger(0, pf + "S", OBJPROP_WIDTH, InpLineWidth + 2);
+
+   //--- labels
+   if(full)
+     {
+      double tpPts  = (p.tp - p.entry) * p.dir / _Point;
+      double slPts  = (p.entry - p.sl) * p.dir / _Point;
+      double rr     = (slPts > 0) ? tpPts / slPts : 0;
+      string dirTxt = (p.dir > 0) ? "LONG" : "SHORT";
+
+      string lotsTxt = "";
+      double lots    = CalcLots(p);
+      if(lots > 0)
+         lotsTxt = StringFormat(" | Lots %.2f", lots);
+
+      MakeLabel(pf + "LE", p.t1, p.entry, InpColorEntry,
+                StringFormat("%s %s @ %s%s", dirTxt, _Symbol, DoubleToString(p.entry, _Digits), lotsTxt));
+      MakeLabel(pf + "LT", p.t1, p.tp, InpColorTP,
+                StringFormat("TP %s  (+%.0f points, R %.1f)", DoubleToString(p.tp, _Digits), tpPts, rr));
+      MakeLabel(pf + "LS", p.t1, p.sl, InpColorSL,
+                StringFormat("SL %s  (-%.0f points)", DoubleToString(p.sl, _Digits), slPts));
+     }
+   ObjectMove(0, pf + "LE", 0, p.t1, p.entry);
+   ObjectMove(0, pf + "LT", 0, p.t1, p.tp);
+   ObjectMove(0, pf + "LS", 0, p.t1, p.sl);
+  }
+
+//+------------------------------------------------------------------+
+//| Create / delete                                                  |
+//+------------------------------------------------------------------+
+int CreatePos(const datetime t, const double price, const int dir)
+  {
+   if(ArraySize(g_pos) >= InpMaxPositions)
+     {
+      Alert("LongShortPosition: max positions (", InpMaxPositions, ") reached");
+      return(0);
+     }
+   LSP_Pos p;
+   p.id    = g_nextId++;
+   p.dir   = dir;
+   p.t1    = t;
+   p.t2    = (datetime)((long)t + (long)InpBoxBars * PeriodSeconds());
+   p.entry = price;
+   double dist = InpDefaultDistPoints * _Point;
+   double rr   = MathMax(0.1, InpDefaultRR);
+   p.tp    = price + dir * dist;
+   p.sl    = price - dir * dist / rr;
+
+   int n = ArraySize(g_pos);
+   ArrayResize(g_pos, n + 1);
+   g_pos[n] = p;
+   UpdatePos(g_pos[n]);
+   ChartRedraw();
+   return(p.id);
+  }
+
+void DeletePos(const int id)
+  {
+   if(id == g_dragId)
+      g_dragId = 0;
+   if(id == g_selId)
+     {
+      g_selId   = 0;
+      g_selTail = "";
+     }
+   if(id == g_panelId)
+      HidePanel();
+   ObjectsDeleteAll(0, Pfx(id), -1, -1);
+   for(int i = 0; i < ArraySize(g_pos); i++)
+      if(g_pos[i].id == id)
+        {
+         ArrayRemove(g_pos, i, 1);
+         break;
+        }
+   ChartRedraw();
+  }
+
+void ClearAll()
+  {
+   g_selId   = 0;
+   g_selTail = "";
+   g_dragId  = 0;
+   HidePanel();
+   for(int i = ArraySize(g_pos) - 1; i >= 0; i--)
+      ObjectsDeleteAll(0, Pfx(g_pos[i].id), -1, -1);
+   ArrayResize(g_pos, 0);
+   ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
+//| Toolbar buttons                                                  |
+//+------------------------------------------------------------------+
+void MakeButton(const string nm, const int x, const int y, const string txt, const color bg)
+  {
+   if(ObjectFind(0, nm) < 0)
+      ObjectCreate(0, nm, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+   ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, nm, OBJPROP_XSIZE, 80);
+   ObjectSetInteger(0, nm, OBJPROP_YSIZE, 24);
+   ObjectSetString(0, nm, OBJPROP_TEXT, txt);
+   ObjectSetString(0, nm, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, nm, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, nm, OBJPROP_BORDER_COLOR, clrDimGray);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(0, nm, OBJPROP_STATE, false);
+  }
+
+void UpdateButtons()
+  {
+   //--- corner = right-upper: XDISTANCE = from right chart edge to the object's
+   //    LEFT side, object extends rightward. Size=80 -> keep xd >= 90 to stay inside.
+   //    visual order left->right: LONG, SHORT, CLEAR
+   MakeButton(BTN_LONG,  262, 10, "LONG",  (g_mode == 1)  ? clrForestGreen : clrDimGray);
+   MakeButton(BTN_SHORT, 176, 10, "SHORT", (g_mode == -1) ? clrFireBrick   : clrDimGray);
+   MakeButton(BTN_CLEAR, 90,  10, "CLEAR", clrDarkSlateGray);
+   //--- while armed, disable chart panning so mouse drag draws instead of scrolls
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, (g_mode == 0));
+   ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
+//| Is a chart pixel coordinate inside the toolbar button strip?     |
+//+------------------------------------------------------------------+
+bool InButtonArea(const int x, const int y)
+  {
+   int cw = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   if(y > 200)   // buttons + edit + panel live in the top strip
+      return(false);
+   string btns[7] = { BTN_LONG, BTN_SHORT, BTN_CLEAR,
+                      "LSPB_PV1", "LSPB_PV2", "LSPB_POK", "LSPB_PCL" };
+   for(int i = 0; i < 7; i++)
+     {
+      if(ObjectFind(0, btns[i]) < 0)
+         continue;
+      int bx = (int)ObjectGetInteger(0, btns[i], OBJPROP_XDISTANCE);
+      int by = (int)ObjectGetInteger(0, btns[i], OBJPROP_YDISTANCE);
+      int sx = (int)ObjectGetInteger(0, btns[i], OBJPROP_XSIZE);
+      int sy = (int)ObjectGetInteger(0, btns[i], OBJPROP_YSIZE);
+      int left  = cw - bx;            // CORNER_RIGHT_UPPER: left edge sits at (width - xd)
+      int right = left + sx;
+      if(x >= left && x <= right && y >= by && y <= by + sy)
+         return(true);
+     }
+   return(false);
+  }
+
+//+------------------------------------------------------------------+
+//| Drag handling                                                    |
+//+------------------------------------------------------------------+
+void HandleDrag(const string name)
+  {
+   int id = IdFromName(name);
+   if(id < 0)
+      return;
+   int len = StringLen(name);
+   string tail = StringSubstr(name, len - 1);
+   if(tail != "E" && tail != "T" && tail != "S")
+      return;
+
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != id)
+         continue;
+      LSP_Pos p = g_pos[i];
+      double newPrice = ObjectGetDouble(0, name, OBJPROP_PRICE, 0);
+      datetime newT1  = (datetime)ObjectGetInteger(0, name, OBJPROP_TIME, 0);
+      datetime newT2  = (datetime)ObjectGetInteger(0, name, OBJPROP_TIME, 1);
+      p.t1 = newT1;
+      p.t2 = newT2;
+      if(tail == "E")
+        {
+         double delta = newPrice - p.entry;
+         p.entry += delta;
+         p.tp    += delta;
+         p.sl    += delta;
+        }
+      else
+         if(tail == "T")
+           {
+            //--- anchor: profit side can never cross below entry (long) / above entry (short)
+            p.tp = (p.dir > 0) ? MathMax(newPrice, p.entry + _Point)
+                               : MathMin(newPrice, p.entry - _Point);
+           }
+         else
+           {
+            //--- anchor: SL must stay on the risk side of the entry
+            p.sl = (p.dir > 0) ? MathMin(newPrice, p.entry - _Point)
+                               : MathMax(newPrice, p.entry + _Point);
+           }
+      g_pos[i] = p;
+      bool full = TextDue();
+      if(!full)
+         g_textPending = p.id;
+      UpdatePos(g_pos[i], full);
+      break;
+     }
+   ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
+   ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
+//| Double-click panel: SL points + R ratio form                     |
+//+------------------------------------------------------------------+
+void MakePanelEdit(const string nm, const int xd, const int y, const string val)
+  {
+   if(ObjectFind(0, nm) < 0)
+      ObjectCreate(0, nm, OBJ_EDIT, 0, 0, 0);
+   ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+   ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, xd);
+   ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, nm, OBJPROP_XSIZE, 90);
+   ObjectSetInteger(0, nm, OBJPROP_YSIZE, 22);
+   ObjectSetString(0, nm, OBJPROP_TEXT, val);
+   ObjectSetString(0, nm, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, nm, OBJPROP_BGCOLOR, clrBlack);
+   ObjectSetInteger(0, nm, OBJPROP_BORDER_COLOR, clrGray);
+   ObjectSetInteger(0, nm, OBJPROP_ALIGN, ALIGN_CENTER);
+   ObjectSetInteger(0, nm, OBJPROP_READONLY, false);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+  }
+
+void MakePanelLabel(const string nm, const int xd, const int y, const string txt)
+  {
+   if(ObjectFind(0, nm) < 0)
+      ObjectCreate(0, nm, OBJ_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+   ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, xd);
+   ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, y);
+   ObjectSetString(0, nm, OBJPROP_TEXT, txt);
+   ObjectSetString(0, nm, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_RIGHT_UPPER);
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, clrSilver);
+   ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+  }
+
+void MakePanelButton(const string nm, const int xd, const int y, const string txt, const color bg)
+  {
+   if(ObjectFind(0, nm) < 0)
+      ObjectCreate(0, nm, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+   ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, xd);
+   ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, nm, OBJPROP_XSIZE, 80);
+   ObjectSetInteger(0, nm, OBJPROP_YSIZE, 22);
+   ObjectSetString(0, nm, OBJPROP_TEXT, txt);
+   ObjectSetString(0, nm, OBJPROP_FONT, "Arial");
+   ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 9);
+   ObjectSetInteger(0, nm, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, nm, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, nm, OBJPROP_BORDER_COLOR, clrDimGray);
+   ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(0, nm, OBJPROP_STATE, false);
+  }
+
+void ShowPanel(const int id)
+  {
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != id)
+         continue;
+      HidePanel();
+      LSP_Pos p = g_pos[i];
+      double slPts = MathAbs(p.entry - p.sl) / _Point;
+      double slD   = MathAbs(p.entry - p.sl);
+      double rr    = (slD > 0) ? MathAbs(p.tp - p.entry) / slD : InpDefaultRR;
+      g_panelOpen = true;
+      g_panelId   = id;
+      MakePanelLabel("LSPB_PTL", 110, 68, StringFormat("Position %d (%s)", id, p.dir > 0 ? "LONG" : "SHORT"));
+      MakePanelLabel("LSPB_PL1", 110, 94, "SL points:");
+      MakePanelEdit("LSPB_PV1", 100, 90, DoubleToString(slPts, 0));
+      MakePanelLabel("LSPB_PL2", 110, 120, "Risk ratio:");
+      MakePanelEdit("LSPB_PV2", 100, 116, DoubleToString(rr, 1));
+      MakePanelButton("LSPB_POK", 100, 144, "SET", clrForestGreen);
+      MakePanelButton("LSPB_PCL", 190, 144, "CLOSE", clrDarkSlateGray);
+      ChartRedraw();
+      break;
+     }
+  }
+
+void HidePanel()
+  {
+   ObjectsDeleteAll(0, "LSPB_P", -1, -1);
+   g_panelOpen = false;
+   g_panelId   = 0;
+  }
+
+void ApplyPanel()
+  {
+   if(!g_panelOpen || g_panelId <= 0)
+      return;
+   double pts = StringToDouble(ObjectGetString(0, "LSPB_PV1", OBJPROP_TEXT));
+   double rr  = StringToDouble(ObjectGetString(0, "LSPB_PV2", OBJPROP_TEXT));
+   if(pts <= 0 || rr <= 0)
+     {
+      Alert("LongShortPosition: SL points and R ratio must be > 0");
+      return;
+     }
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != g_panelId)
+         continue;
+      LSP_Pos p = g_pos[i];
+      double slDist = pts * _Point;
+      p.sl = p.entry - p.dir * slDist;
+      p.tp = p.entry + p.dir * slDist * rr;
+      g_pos[i] = p;
+      UpdatePos(g_pos[i], true);
+      SelectPos(p.id, "S");
+      ChartRedraw();
+      break;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Selection for keyboard adjustment                                |
+//+------------------------------------------------------------------+
+void SetLineWidths(const int id, const string hl)
+  {
+   string pf = Pfx(id);
+   ObjectSetInteger(0, pf + "E", OBJPROP_WIDTH, (hl == "E") ? InpLineWidth + 2 : InpLineWidth);
+   ObjectSetInteger(0, pf + "T", OBJPROP_WIDTH, (hl == "T") ? InpLineWidth + 2 : InpLineWidth);
+   ObjectSetInteger(0, pf + "S", OBJPROP_WIDTH, (hl == "S") ? InpLineWidth + 2 : InpLineWidth);
+  }
+
+void SelectPos(const int id, const string tail)
+  {
+   if(g_selId > 0)
+      SetLineWidths(g_selId, "");
+   g_selId   = id;
+   g_selTail = tail;
+   SetLineWidths(id, tail);
+   ChartRedraw();
+  }
+
+void DeselectPos()
+  {
+   if(g_selId > 0)
+      SetLineWidths(g_selId, "");
+   g_selId   = 0;
+   g_selTail = "";
+  }
+
+//+------------------------------------------------------------------+
+//| Move the selected line by dPrice; TP re-scales to keep R:R       |
+//+------------------------------------------------------------------+
+void AdjustSelected(const double dPrice)
+  {
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != g_selId)
+         continue;
+      LSP_Pos p = g_pos[i];
+      if(g_selTail == "E")
+        {
+         p.entry += dPrice;
+         p.tp    += dPrice;
+         p.sl    += dPrice;
+        }
+      else
+         if(g_selTail == "T")
+           {
+            double newTp = p.tp + dPrice;
+            if((p.dir > 0 && newTp >= p.entry + _Point) ||
+               (p.dir < 0 && newTp <= p.entry - _Point))
+               p.tp = newTp;                 // SL untouched, R changes
+           }
+           else                              // "S"
+           {
+            double newSl = p.sl + dPrice;
+            if((p.dir > 0 && newSl <= p.entry - _Point) ||
+               (p.dir < 0 && newSl >= p.entry + _Point))
+              {
+               double oldSlDist = MathAbs(p.entry - p.sl);
+               double rr = (oldSlDist > 0) ? MathAbs(p.tp - p.entry) / oldSlDist : MathMax(0.1, InpDefaultRR);
+               p.sl = newSl;
+               p.tp = p.entry + p.dir * MathAbs(newSl - p.entry) * rr;   // keep R:R
+              }
+           }
+      g_pos[i] = p;
+      UpdatePos(g_pos[i], true);
+      ChartRedraw();
+      break;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Does price x legally belong to the selected line?                |
+//+------------------------------------------------------------------+
+bool TailOK(const string tail, const LSP_Pos &p, const double x)
+  {
+   if(tail == "E")
+      return(true);
+   if(tail == "T")
+      return((p.dir > 0) ? x >= p.entry + _Point : x <= p.entry - _Point);
+   return((p.dir > 0) ? x <= p.entry - _Point : x >= p.entry + _Point);
+  }
+
+//+------------------------------------------------------------------+
+//| Arrow Up/Down: snap selected line to nearest candle OHLC within  |
+//| the box's bar range (neighbouring candles), direction = dir.     |
+//| Falls back to InpStepPoints when no candidate exists.            |
+//+------------------------------------------------------------------+
+void SnapSelectedToCandle(const int dir)
+  {
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != g_selId)
+         continue;
+      LSP_Pos p = g_pos[i];
+      string  tail = g_selTail;
+      double  cur  = (tail == "E") ? p.entry : (tail == "T") ? p.tp : p.sl;
+
+      int bFirst = iBarShift(_Symbol, _Period, (datetime)p.t2); // newest bar of box
+      int bLast  = iBarShift(_Symbol, _Period, (datetime)p.t1); // oldest bar of box
+      if(bFirst < 0)
+         bFirst = 0;
+      if(bLast < 0)
+         bLast = iBars(_Symbol, _Period) - 1;
+
+      double best = 0;
+      bool   found = false;
+      for(int b = bFirst; b <= bLast; b++)
+        {
+         double cand[4];
+         cand[0] = iClose(_Symbol, _Period, b);
+         cand[1] = iOpen(_Symbol,  _Period, b);
+         cand[2] = iHigh(_Symbol,  _Period, b);
+         cand[3] = iLow(_Symbol,   _Period, b);
+         for(int k = 0; k < 4; k++)
+           {
+            double x = cand[k];
+            if(x == 0 || x == EMPTY_VALUE || !TailOK(tail, p, x))
+               continue;
+            if(dir > 0)   // nearest ABOVE current
+              {
+               if(x <= cur)
+                  continue;
+               if(!found || x < best)
+                 { best = x; found = true; }
+              }
+            else          // nearest BELOW current
+              {
+               if(x >= cur)
+                  continue;
+               if(!found || x > best)
+                 { best = x; found = true; }
+              }
+           }
+        }
+
+      if(!found)
+        {
+         AdjustSelected(dir * InpStepPoints * _Point);
+         return;
+        }
+
+      if(tail == "E")
+         AdjustSelected(best - cur);
+      else
+         if(tail == "T")
+           {
+            p.tp = best;
+            g_pos[i] = p;
+            UpdatePos(g_pos[i], true);
+            ChartRedraw();
+           }
+         else
+           {
+            double oldSlDist = MathAbs(p.entry - p.sl);
+            double rr = (oldSlDist > 0) ? MathAbs(p.tp - p.entry) / oldSlDist
+                                        : MathMax(0.1, InpDefaultRR);
+            p.sl = best;
+            p.tp = p.entry + p.dir * MathAbs(best - p.entry) * rr;
+            g_pos[i] = p;
+            UpdatePos(g_pos[i], true);
+            ChartRedraw();
+           }
+      return;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Arrow Left/Right: shift whole box by one bar, entry snaps to     |
+//| that candle's open time (price levels unchanged)                 |
+//+------------------------------------------------------------------+
+void MoveBoxHorizontal(const int dir)
+  {
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != g_selId)
+         continue;
+      LSP_Pos p = g_pos[i];
+      int bar = iBarShift(_Symbol, _Period, (datetime)p.t1);
+      if(bar < 0)
+         bar = iBars(_Symbol, _Period) - 1;
+      int idx = bar - dir;                 // right(+1) = one newer bar = lower index
+      if(idx < 0)
+         idx = 0;
+      int maxIdx = iBars(_Symbol, _Period) - 1;
+      if(idx > maxIdx)
+         idx = maxIdx;
+      datetime nt = iTime(_Symbol, _Period, idx);
+      if(nt == 0)
+         return;
+      long w = (long)p.t2 - (long)p.t1;
+      p.t1 = nt;                           // middle/entry line now sits on candle open
+      p.t2 = (datetime)((long)nt + w);
+      g_pos[i] = p;
+      UpdatePos(g_pos[i], true);
+      ChartRedraw();
+      return;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Double-click on chart: hit-test position lines, open panel       |
+//+------------------------------------------------------------------+
+void TryOpenPanelAt(const int mx, const int my)
+  {
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      LSP_Pos p = g_pos[i];
+      datetime t = 0;
+      double   pr = 0;
+      int      sc = 0;
+      if(!ChartXYToTimePrice(0, mx, my, sc, t, pr))
+         continue;
+      if(t < p.t1 || t > p.t2)     // click outside box time range
+         continue;
+      double prices[3] = { p.entry, p.tp, p.sl };
+      string tails[3]  = { "E", "T", "S" };
+      for(int k = 0; k < 3; k++)
+        {
+         int px = 0, py = 0;
+         if(!ChartTimePriceToXY(0, 0, p.t1, prices[k], px, py))
+            continue;
+         if(MathAbs(py - my) <= 5)   // within 5 px of the line
+           {
+            SelectPos(p.id, tails[k]);
+            ShowPanel(p.id);
+            return;
+           }
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Double-click detection / panel buttons / selection               |
+//+------------------------------------------------------------------+
+void HandleChartClick(const int mx, const int my)
+  {
+   uint now = GetTickCount();
+   bool dbl = (g_lastClickMs != 0 && (int)(now - g_lastClickMs) < 400 &&
+               MathAbs(mx - g_lastClickX) <= 6 && MathAbs(my - g_lastClickY) <= 6);
+   g_lastClickMs = now;
+   g_lastClickX  = mx;
+   g_lastClickY  = my;
+   if(dbl && !InButtonArea(mx, my))
+      TryOpenPanelAt(mx, my);
+  }
+
+//+------------------------------------------------------------------+
+//| Init / Deinit                                                    |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   if(InpDefaultDistPoints < 1 || InpBoxBars < 1 || InpMaxPositions < 1)
+      return(INIT_PARAMETERS_INCORRECT);
+   //--- enable chart events this indicator needs (mouse moves and object deletes
+   //    are NOT sent to indicators by default)
+   ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
+   ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
+   IndicatorSetString(INDICATOR_SHORTNAME, "LongShortPosition");
+   UpdateButtons();
+   return(INIT_SUCCEEDED);
+  }
+
+void OnDeinit(const int reason)
+  {
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   ObjectsDeleteAll(0, "LSP_",  -1, -1);
+   ObjectsDeleteAll(0, "LSPB_", -1, -1);
+   ChartRedraw();
+  }
+
+int OnCalculate(const int rates_total, const int prev_calculated,
+                const datetime &time[], const double &open[], const double &high[],
+                const double &low[], const double &close[], const long &tick_volume[],
+                const long &volume[], const int &spread[])
+  {
+   return(rates_total);
+  }
+
+//+------------------------------------------------------------------+
+//| Chart events                                                     |
+//+------------------------------------------------------------------+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+  {
+   //--- toolbar buttons
+   if(id == CHARTEVENT_OBJECT_CLICK)
+     {
+      if(sparam == BTN_LONG)
+        {
+         g_mode = (g_mode == 1) ? 0 : 1;
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         UpdateButtons();
+         return;
+        }
+      if(sparam == BTN_SHORT)
+        {
+         g_mode = (g_mode == -1) ? 0 : -1;
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         UpdateButtons();
+         return;
+        }
+      if(sparam == BTN_CLEAR)
+        {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         ClearAll();
+         return;
+        }
+      if(sparam == "LSPB_POK")
+        {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         ApplyPanel();
+         return;
+        }
+      if(sparam == "LSPB_PCL")
+        {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         HidePanel();
+         return;
+        }
+      //--- clicked a position line -> select for keyboard; double-click opens panel
+      int cid = IdFromName(sparam);
+      if(cid > 0)
+        {
+         string ct = StringSubstr(sparam, StringLen(sparam) - 1);
+         if(ct == "E" || ct == "T" || ct == "S")
+           {
+            ObjectSetInteger(0, sparam, OBJPROP_SELECTED, false);
+            uint now = GetTickCount();
+            if(g_lastClickObj == sparam && now - g_lastClickTick < 400)
+              {
+               g_lastClickObj = "";
+               SelectPos(cid, ct);
+               ShowPanel(cid);
+              }
+            else
+              {
+               g_lastClickObj = sparam;
+               g_lastClickTick = now;
+               SelectPos(cid, ct);
+              }
+           }
+        }
+      return;
+     }
+
+   //--- plain chart click: also feeds double-click detection
+   if(id == CHARTEVENT_CLICK && g_mode == 0 && g_dragId == 0)
+     {
+      HandleChartClick((int)lparam, (int)dparam);
+      return;
+     }
+
+   //--- fallback: plain click (works even if drag events don't arrive)
+   if(id == CHARTEVENT_CLICK && g_mode != 0 && g_dragId == 0)
+     {
+      if(InButtonArea((int)lparam, (int)dparam))   // the click was on a toolbar button
+         return;
+      datetime t = 0;
+      double   pr = 0;
+      int      sc = 0;
+      if(ChartXYToTimePrice(0, (int)lparam, (int)dparam, sc, t, pr) && pr > 0)
+        {
+         CreatePos(t, pr, g_mode);
+         g_mode = 0;
+         UpdateButtons();
+        }
+      return;
+     }
+
+   //--- drag-to-draw: press starts, move reshapes, release finishes
+   if(id == CHARTEVENT_MOUSE_MOVE)
+     {
+      long flags = (long)sparam;              // bit 1 = left mouse button state
+      bool down  = (flags & 1) != 0;
+      datetime t = 0;
+      double   pr = 0;
+      int      sc = 0;
+      bool  okPos = ChartXYToTimePrice(0, (int)lparam, (int)dparam, sc, t, pr) && pr > 0;
+
+      //--- true double-click (bit 2 = double click flag arrives with the press)
+      if(down && (flags & 2) != 0 && g_mode == 0 && g_dragId == 0 &&
+         !InButtonArea((int)lparam, (int)dparam))
+         TryOpenPanelAt((int)lparam, (int)dparam);
+
+      //--- snap to nearest candle OHLC / bar open; hold Ctrl to disable
+      bool ctrl = g_ctrlDown || (flags & 16) != 0 || (flags & 8) != 0;
+      if(okPos)
+        {
+         datetime ts;
+         double   ps;
+         SnapCandle(t, pr, ctrl, ts, ps);
+         t = ts;
+         pr = ps;
+        }
+
+      if(g_mode != 0 && g_dragId == 0 && down && okPos &&
+         !InButtonArea((int)lparam, (int)dparam))
+        {
+         //--- mouse pressed on the chart with an armed mode: start preview
+         g_dragId = CreatePos(t, pr, g_mode);
+         return;
+        }
+      if(g_dragId > 0)
+        {
+         if(!down)
+           {
+            //--- release: finish drawing, refresh label texts once
+            for(int i = 0; i < ArraySize(g_pos); i++)
+               if(g_pos[i].id == g_dragId)
+                 {
+                  UpdatePos(g_pos[i], true);
+                  break;
+                 }
+            g_dragId = 0;
+            g_mode   = 0;
+            UpdateButtons();
+            return;
+           }
+         if(!okPos)
+            return;
+         //--- live-reshape the preview: y sets SL (risk side), x sets box width,
+         //--- TP follows from InpDefaultRR
+         for(int i = 0; i < ArraySize(g_pos); i++)
+           {
+            if(g_pos[i].id != g_dragId)
+               continue;
+            LSP_Pos p = g_pos[i];
+            double  slPrice = (p.dir > 0) ? MathMin(pr, p.entry - _Point)
+                                          : MathMax(pr, p.entry + _Point);
+            if(MathAbs(slPrice - p.entry) >= _Point)
+              {
+               double rr = MathMax(0.1, InpDefaultRR);
+               p.sl = slPrice;
+               p.tp = p.entry + p.dir * MathAbs(slPrice - p.entry) * rr;
+              }
+            if(t > p.t1)
+               p.t2 = t;
+            g_pos[i] = p;
+            //--- 30fps: geometry moves every event, texts rebuild at max 30/sec
+            bool full = TextDue();
+            if(!full)
+               g_textPending = p.id;
+            UpdatePos(g_pos[i], full);
+            ChartRedraw();   // repaint immediately, don't wait for next tick
+            break;
+           }
+         return;
+        }
+
+      //--- any button release (including line drags): flush throttled text
+      if(!down && g_textPending > 0)
+        {
+         for(int i = 0; i < ArraySize(g_pos); i++)
+            if(g_pos[i].id == g_textPending)
+              {
+               UpdatePos(g_pos[i], true);
+               break;
+              }
+         g_textPending = 0;
+         ChartRedraw();
+         return;
+        }
+      return;
+     }
+
+   //--- line dragged
+   if(id == CHARTEVENT_OBJECT_DRAG)
+     {
+      HandleDrag(sparam);
+      return;
+     }
+
+   //--- user deleted one object -> remove whole position
+   if(id == CHARTEVENT_OBJECT_DELETE)
+     {
+      int pid = IdFromName(sparam);
+      if(pid > 0)
+         DeletePos(pid);
+      return;
+     }
+
+   //--- keyboard
+   if(id == CHARTEVENT_KEYDOWN)
+     {
+      //--- track real Ctrl state (17=VK_CONTROL, 164=VK_LCONTROL, 165=VK_RCONTROL)
+      if(lparam == 17 || lparam == 164 || lparam == 165)
+        {
+         g_ctrlDown = true;
+         return;
+        }
+      //--- ESC: cancel arming / remove in-progress preview / deselect
+      if(lparam == 27)
+        {
+         if(g_dragId > 0)
+           {
+            DeletePos(g_dragId);
+            g_dragId = 0;
+           }
+         DeselectPos();
+         HidePanel();
+         g_mode = 0;
+         UpdateButtons();
+         return;
+        }
+      if(g_selId > 0)
+        {
+         if(lparam == 38)      { SnapSelectedToCandle(+1); return; }  // Up:   snap line to nearest candle OHLC above
+         if(lparam == 40)      { SnapSelectedToCandle(-1); return; }  // Down: snap line to nearest candle OHLC below
+         if(lparam == 33)      { AdjustSelected( (double)InpStepBigPoints * _Point); return; } // PageUp
+         if(lparam == 34)      { AdjustSelected(-(double)InpStepBigPoints * _Point); return; } // PageDown
+         if(lparam == 37)      { MoveBoxHorizontal(-1); return; }     // Left: shift box one bar left
+         if(lparam == 39)      { MoveBoxHorizontal(+1); return; }     // Right: shift box one bar right
+         return;
+        }
+      return;
+     }
+
+   //--- Ctrl released
+   if(id == CHARTEVENT_KEYUP)
+     {
+      if(lparam == 17 || lparam == 164 || lparam == 165)
+         g_ctrlDown = false;
+      return;
+     }
+  }
+//+------------------------------------------------------------------+

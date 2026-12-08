@@ -1,0 +1,3 @@
+# Compiled MT5 binaries and MetaEditor artifacts
+*.ex5
+*.log

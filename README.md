@@ -36,7 +36,8 @@ Standalone alert indicator; no plot, no repainting.
 
 ### Features
 - Alert when **RSI crosses above an overbought level** (default 70) or **below an oversold level** (default 30)
-- Fires **once per crossed bar**, on **closed bars** only (the cross is evaluated on bar close, so no repainting)
+- **RSI × signal-MA cross with midline filter**: alert when RSI crosses **above** its MA while still **below 50** (early buy momentum), or crosses **below** its MA while **above 50** (early sell momentum) — threshold via `InpMaLevel` (0 disables the filter); MA defaults to **SMMA 14** (smoothed), method selectable SMA/EMA/SMMA/LWMA
+- Both triggers fire **once per crossed bar**, on **closed bars** only (the cross is evaluated on bar close, so no repainting); if both happen on the same bar the alert lists both lines
 - Alert channels: popup `Alert()`, sound file, mobile push (`SendNotification`)
 - Optional zone filter: `InpOnlyInZone = true` restricts alerts to bars that fall inside an active **TradingTimeZones** session (detected from its chart objects, so the indicators stay independent)
 - Works on the timeframe of the chart it is attached to; create separate instances per timeframe

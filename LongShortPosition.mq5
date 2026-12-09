@@ -1428,7 +1428,9 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          HidePanel();
          return;
         }
-      //--- clicked a position line -> select for keyboard; double-click opens panel
+      //--- clicked a position line -> select AND open the editor panel
+      //    (MT5 does not reliably deliver the 2nd click of a double-click on
+      //     an object, so single-click opening is the dependable behavior)
       int cid = IdFromName(sparam);
       if(cid > 0)
         {
@@ -1436,19 +1438,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          if(ct == "E" || ct == "T" || ct == "S")
            {
             ObjectSetInteger(0, sparam, OBJPROP_SELECTED, false);
-            uint now = GetTickCount();
-            if(g_lastClickObj == sparam && now - g_lastClickTick < 400)
-              {
-               g_lastClickObj = "";
-               SelectPos(cid, ct);
-               ShowPanel(cid);
-              }
-            else
-              {
-               g_lastClickObj = sparam;
-               g_lastClickTick = now;
-               SelectPos(cid, ct);
-              }
+            SelectPos(cid, ct);
+            ShowPanel(cid);
            }
         }
       return;

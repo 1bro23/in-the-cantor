@@ -5,6 +5,8 @@
 //|    - entry / TP / SL lines + transparent profit & risk boxes     |
 //|    - drag the lines to adjust; drag ENTRY moves the whole box    |
 //|    - shows pips, R:R and (optionally) position size for risk     |
+//|    - double-click a position -> 3 anchor points + edit panel     |
+//|    - press Delete to remove the whole selected position          |
 //|    - delete any line of a position to remove the whole group     |
 //+------------------------------------------------------------------+
 #property copyright "LongShortPosition"
@@ -66,12 +68,17 @@ int      g_selId        = 0;   // selected position (keyboard adjust target)
 string   g_selTail      = "";  // which line: "E","T","S"
 bool     g_panelOpen    = false;
 int      g_panelId      = 0;
+int      g_dotsId       = 0;     // position showing the 3 anchor points
 uint     g_lastClickTick = 0;  // double-click detection
 string   g_lastClickObj  = "";
 bool     g_ctrlDown      = false;  // real Ctrl state from key events
 uint     g_lastClickMs   = 0;      // double-click on chart (pixel based)
 int      g_lastClickX    = 0;
 int      g_lastClickY    = 0;
+bool     g_editFocus     = false;  // cursor inside an edit box (block Delete key)
+bool     g_prevDown      = false;  // left button state on the previous mouse event
+int      g_anchorIdx     = 0;      // anchor point currently dragged (1..3, 0 = none)
+bool     g_anchorHover   = false;  // cursor over an anchor (chart panning off)
 int      g_wins          = 0;      // session statistics
 int      g_losses        = 0;
 datetime g_mouseT      = 0;        // latest mouse position (for drag snapping)
@@ -683,6 +690,9 @@ void UpdatePos(LSP_Pos &p, const bool full = true)
    ObjectMove(0, pf + "LE", 0, p.t1, p.entry);
    ObjectMove(0, pf + "LT", 0, p.t1, p.tp);
    ObjectMove(0, pf + "LS", 0, p.t1, p.sl);
+   //--- keep the anchor points glued to the selected line while shown
+   if(g_dotsId == p.id)
+      PositionDots(p);
   }
 
 //+------------------------------------------------------------------+
@@ -727,6 +737,8 @@ void DeletePos(const int id)
      }
    if(id == g_panelId)
       HidePanel();
+   if(id == g_dotsId)
+      HideDots();
    ObjectsDeleteAll(0, Pfx(id), -1, -1);
    for(int i = 0; i < ArraySize(g_pos); i++)
       if(g_pos[i].id == id)
@@ -748,6 +760,7 @@ void ClearAll()
    g_losses  = 0;
    ArrayResize(g_counted, 0);
    HidePanel();
+   HideDots();
    for(int i = ArraySize(g_pos) - 1; i >= 0; i--)
       ObjectsDeleteAll(0, Pfx(g_pos[i].id), -1, -1);
    ArrayResize(g_pos, 0);
@@ -820,6 +833,26 @@ bool InButtonArea(const int x, const int y)
 //+------------------------------------------------------------------+
 //| Drag handling                                                    |
 //+------------------------------------------------------------------+
+//--- snap a dragged price to a neighbour candle OHLC (around the mouse)
+double SnapDragPrice(const double pr, const datetime tref)
+  {
+   if(!InpSnapCandle || g_ctrlDown)
+      return(pr);
+   int cbar = g_mouseValid ? iBarShift(_Symbol, _Period, g_mouseT)
+                           : iBarShift(_Symbol, _Period, tref);
+   if(cbar < 0)
+      return(pr);
+   int n     = (int)MathMax(1, InpSnapBars);
+   int bFrom = MathMax(0, cbar - n);
+   int bTo   = MathMin(iBars(_Symbol, _Period) - 1, cbar + n);
+   double bd, bp;
+   int    bb;
+   if(FindNearestOhlc(bFrom, bTo, pr, bd, bp, bb) &&
+      bd <= InpSnapDistPoints * _Point)
+      return(bp);
+   return(pr);
+  }
+
 void HandleDrag(const string name)
   {
    int id = IdFromName(name);
@@ -827,6 +860,11 @@ void HandleDrag(const string name)
       return;
    int len = StringLen(name);
    string tail = StringSubstr(name, len - 1);
+   if(tail == "1" || tail == "2" || tail == "3")
+     {
+      HandleAnchorDrag(id, name, tail);   // dragged one of the 3 anchor points
+      return;
+     }
    if(tail != "E" && tail != "T" && tail != "S")
       return;
 
@@ -838,23 +876,7 @@ void HandleDrag(const string name)
       double newPrice = ObjectGetDouble(0, name, OBJPROP_PRICE, 0);
       datetime newT1  = (datetime)ObjectGetInteger(0, name, OBJPROP_TIME, 0);
       datetime newT2  = (datetime)ObjectGetInteger(0, name, OBJPROP_TIME, 1);
-      //--- snap the dragged line to a neighbour candle OHLC (around the mouse)
-      if(InpSnapCandle && !g_ctrlDown)
-        {
-         int cbar = g_mouseValid ? iBarShift(_Symbol, _Period, g_mouseT)
-                                 : iBarShift(_Symbol, _Period, (datetime)newT1);
-         if(cbar >= 0)
-           {
-            int n     = (int)MathMax(1, InpSnapBars);
-            int bFrom = MathMax(0, cbar - n);
-            int bTo   = MathMin(iBars(_Symbol, _Period) - 1, cbar + n);
-            double bd, bp;
-            int    bb;
-            if(FindNearestOhlc(bFrom, bTo, newPrice, bd, bp, bb) &&
-               bd <= InpSnapDistPoints * _Point)
-               newPrice = bp;
-           }
-        }
+      newPrice = SnapDragPrice(newPrice, (datetime)newT1);
       p.t1 = newT1;
       p.t2 = newT2;
       if(tail == "E")
@@ -887,6 +909,206 @@ void HandleDrag(const string name)
      }
    ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
    ChartRedraw();
+  }
+
+//+------------------------------------------------------------------+
+//| Move / resize the position through one of its anchor points:     |
+//| 1 = start, 2 = middle, 3 = end; dragged to time t / price pr.    |
+//| Vertical motion shifts the anchored line (entry moves the whole  |
+//| box); horizontal motion resizes (ends) or slides (middle) it     |
+//+------------------------------------------------------------------+
+void ApplyAnchor(const int idx, const datetime t, const double pr)
+  {
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != g_dotsId)
+         continue;
+      LSP_Pos  p    = g_pos[i];
+      double   npr  = SnapDragPrice(pr, t);
+      datetime nt   = t;
+      int      nbar = iBarShift(_Symbol, _Period, nt);
+      if(nbar >= 0)                      // box edges follow bar opens
+        {
+         datetime bt = iTime(_Symbol, _Period, nbar);
+         if(bt != 0)
+            nt = bt;
+        }
+      string tl = (g_selTail == "E" || g_selTail == "T" || g_selTail == "S")
+                  ? g_selTail : "E";
+      if(tl == "E")
+        {
+         double delta = npr - p.entry;
+         p.entry += delta;
+         p.tp    += delta;
+         p.sl    += delta;
+        }
+      else
+         if(tl == "T")
+            p.tp = (p.dir > 0) ? MathMax(npr, p.entry + _Point)
+                               : MathMin(npr, p.entry - _Point);
+         else
+            p.sl = (p.dir > 0) ? MathMin(npr, p.entry - _Point)
+                               : MathMax(npr, p.entry + _Point);
+      if((long)nt > 0)
+        {
+         if(idx == 1 && nt < p.t2)
+            p.t1 = nt;
+         else
+            if(idx == 3 && nt > p.t1)
+               p.t2 = nt;
+            else
+               if(idx == 2)
+                 {
+                  long mid = ((long)p.t1 + (long)p.t2) / 2;
+                  if(MathAbs((long)nt - mid) >= PeriodSeconds() / 2)
+                    {
+                     long w = (long)p.t2 - (long)p.t1;
+                     p.t1 = (datetime)((long)nt - w / 2);
+                     p.t2 = (datetime)((long)p.t1 + w);
+                    }
+                 }
+        }
+      g_pos[i] = p;
+      ResolvePosition(i);
+      //--- 30fps: geometry every event, label texts rebuilt max 30/sec
+      bool full = TextDue();
+      if(!full)
+         g_textPending = p.id;
+      UpdatePos(g_pos[i], full);
+      ChartRedraw();
+      return;
+     }
+  }
+
+//--- is the pixel (mx,my) on one of the 3 anchor points? -> idx 1..3
+bool AnchorNear(const int mx, const int my, int &idx)
+  {
+   idx = 0;
+   for(int i = 0; i < ArraySize(g_pos); i++)
+     {
+      if(g_pos[i].id != g_dotsId)
+         continue;
+      LSP_Pos p   = g_pos[i];
+      string  tl  = (g_selTail == "E" || g_selTail == "T" || g_selTail == "S")
+                    ? g_selTail : "E";
+      double  pr  = (tl == "T") ? p.tp : (tl == "S") ? p.sl : p.entry;
+      int     x1 = 0, y1 = 0, x2 = 0, y2 = 0, sc = 0;
+      if(!ChartTimePriceToXY(0, sc, p.t1, pr, x1, y1) ||
+         !ChartTimePriceToXY(0, sc, p.t2, pr, x2, y2))
+         return(false);
+      int xs[3] = { x1, (x1 + x2) / 2, x2 };
+      for(int k = 0; k < 3; k++)
+         if(MathAbs(mx - xs[k]) <= 9 && MathAbs(my - y1) <= 9)
+           {
+            idx = k + 1;
+            return(true);
+           }
+      return(false);
+     }
+   return(false);
+  }
+
+//--- fallback: MT5 delivered a native drag event for an anchor point
+void HandleAnchorDrag(const int id, const string name, const string tail)
+  {
+   ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
+   if(g_dotsId != id)
+     {
+      ObjectDelete(0, name);             // stale anchor from a previous selection
+      ChartRedraw();
+      return;
+     }
+   if(g_anchorIdx == 0 && g_mouseValid)  // live mouse-move drag did not run: apply now
+      ApplyAnchor((int)StringToInteger(tail), g_mouseT, g_mouseP);
+  }
+
+//+------------------------------------------------------------------+
+//| 3 anchor points on the selected line (start / middle / end),     |
+//| shown after double-click; they are draggable handles that move   |
+//| or resize the position like TradingView anchors                  |
+//+------------------------------------------------------------------+
+void PositionDots(const LSP_Pos &p)
+  {
+   string tl = (p.id == g_selId) ? g_selTail : "E";
+   if(tl != "E" && tl != "T" && tl != "S")
+      tl = "E";
+   double pr = (tl == "T") ? p.tp : (tl == "S") ? p.sl : p.entry;
+   color  hc = (tl == "T") ? InpColorTP : (tl == "S") ? InpColorSL : InpColorEntry;
+
+   int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+   int sc = 0;
+   if(!ChartTimePriceToXY(0, sc, p.t1, pr, x1, y1) ||
+      !ChartTimePriceToXY(0, sc, p.t2, pr, x2, y2))
+      return;
+   int xs[3] = { x1, (x1 + x2) / 2, x2 };
+   string nm[3] = { Pfx(p.id) + "D1", Pfx(p.id) + "D2", Pfx(p.id) + "D3" };
+   for(int i = 0; i < 3; i++)
+     {
+      if(ObjectFind(0, nm[i]) < 0)
+         ObjectCreate(0, nm[i], OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, nm[i], OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, nm[i], OBJPROP_XDISTANCE, xs[i] - 4);
+      ObjectSetInteger(0, nm[i], OBJPROP_YDISTANCE, y1 - 4);
+      ObjectSetInteger(0, nm[i], OBJPROP_XSIZE, 8);
+      ObjectSetInteger(0, nm[i], OBJPROP_YSIZE, 8);
+      ObjectSetInteger(0, nm[i], OBJPROP_BGCOLOR, clrWhite);
+      ObjectSetInteger(0, nm[i], OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, nm[i], OBJPROP_COLOR, hc);
+      ObjectSetInteger(0, nm[i], OBJPROP_WIDTH, 1);
+      ObjectSetInteger(0, nm[i], OBJPROP_BACK, false);
+      ObjectSetInteger(0, nm[i], OBJPROP_SELECTABLE, true);   // grab to move the line
+      ObjectSetInteger(0, nm[i], OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, nm[i], OBJPROP_ZORDER, 7);
+     }
+  }
+
+void ShowDots(const int id)
+  {
+   if(id <= 0)
+      return;
+   if(g_dotsId != id)
+      HideDots();              // selection moved: clear the old handle
+   for(int i = 0; i < ArraySize(g_pos); i++)
+      if(g_pos[i].id == id)
+        {
+         g_dotsId = id;
+         PositionDots(g_pos[i]);
+         ChartRedraw();
+         return;
+        }
+  }
+
+void HideDots()
+  {
+   g_anchorIdx = 0;
+   if(g_anchorHover)              // restore panning if it was suppressed for hover
+     {
+      g_anchorHover = false;
+      if(g_mode == 0)
+         ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+     }
+   if(g_dotsId <= 0)
+      return;
+   string nm = Pfx(g_dotsId) + "D";
+   ObjectDelete(0, nm);
+   ObjectDelete(0, nm + "1");
+   ObjectDelete(0, nm + "2");
+   ObjectDelete(0, nm + "3");
+   g_dotsId = 0;
+  }
+
+//--- reposition the handle (pixel-anchored: must follow scroll/zoom)
+void UpdateDots()
+  {
+   if(g_dotsId <= 0)
+      return;
+   for(int i = 0; i < ArraySize(g_pos); i++)
+      if(g_pos[i].id == g_dotsId)
+        {
+         PositionDots(g_pos[i]);
+         return;
+        }
+   HideDots();                 // position is gone
   }
 
 //+------------------------------------------------------------------+
@@ -949,6 +1171,8 @@ void MakePanelButton(const string nm, const int xd, const int y, const string tx
 
 void ShowPanel(const int id)
   {
+   //--- the 3 anchor points appear together with the panel (double-click select)
+   ShowDots(id);
    //--- already showing this position: do nothing (prevents delete/recreate flicker)
    if(g_panelOpen && g_panelId == id)
       return;
@@ -1047,6 +1271,7 @@ void SelectPos(const int id, const string tail)
    g_selId   = id;
    g_selTail = tail;
    SetLineWidths(id, tail);
+   ShowDots(id);          // 3 anchor points on the selected line
    ChartRedraw();
   }
 
@@ -1056,6 +1281,7 @@ void DeselectPos()
       SetLineWidths(g_selId, "");
    g_selId   = 0;
    g_selTail = "";
+   HideDots();
   }
 
 //+------------------------------------------------------------------+
@@ -1243,6 +1469,9 @@ void MoveBoxHorizontal(const int dir)
 //+------------------------------------------------------------------+
 void TryOpenPanelAt(const int mx, const int my)
   {
+   double bestDist = DBL_MAX;
+   int    bestId   = 0;
+   string bestTail = "E";
    for(int i = 0; i < ArraySize(g_pos); i++)
      {
       LSP_Pos p = g_pos[i];
@@ -1267,6 +1496,27 @@ void TryOpenPanelAt(const int mx, const int my)
             return;
            }
         }
+      //--- anywhere inside the profit/risk area: remember nearest line
+      double top = MathMax(p.entry, MathMax(p.tp, p.sl));
+      double bot = MathMin(p.entry, MathMin(p.tp, p.sl));
+      if(pr <= top && pr >= bot)
+        {
+         for(int k = 0; k < 3; k++)
+           {
+            double d = MathAbs(pr - prices[k]);
+            if(d < bestDist)
+              {
+               bestDist = d;
+               bestId   = p.id;
+               bestTail = tails[k];
+              }
+           }
+        }
+     }
+   if(bestId > 0)                   // no exact line hit: select the nearest one
+     {
+      SelectPos(bestId, bestTail);
+      ShowPanel(bestId);
      }
   }
 
@@ -1292,6 +1542,18 @@ void RebuildFromChart()
   {
    long chartId = ChartID();
    ArrayResize(g_pos, 0);
+   g_dotsId      = 0;
+   g_anchorIdx   = 0;
+   g_anchorHover = false;
+   g_editFocus   = false;
+   //--- stale anchor-point objects are session-only (pixel-anchored, would
+   //    sit at wrong coordinates after the reload) -> drop them
+   for(int i = ObjectsTotal(chartId, 0, -1) - 1; i >= 0; i--)
+     {
+      string nm = ObjectName(chartId, i, 0, -1);
+      if(IdFromName(nm) > 0 && StringFind(nm, "_D") > 3)
+         ObjectDelete(chartId, nm);
+     }
    int total = ObjectsTotal(chartId, 0, -1);
    for(int i = 0; i < total; i++)
      {
@@ -1428,6 +1690,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          HidePanel();
          return;
         }
+      //--- focus went into an edit field: keyboard Delete must not remove
+      //    the position while the user is typing
+      if(sparam == "LSPB_PV1" || sparam == "LSPB_PV2")
+        {
+         g_editFocus = true;
+         return;
+        }
       //--- clicked a position line -> select AND open the editor panel
       //    (MT5 does not reliably deliver the 2nd click of a double-click on
       //     an object, so single-click opening is the dependable behavior)
@@ -1441,7 +1710,17 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
             SelectPos(cid, ct);
             ShowPanel(cid);
            }
+         else
+            if(ct == "1" || ct == "2" || ct == "3")   // clicked an anchor point
+               ObjectSetInteger(0, sparam, OBJPROP_SELECTED, false);
         }
+      return;
+     }
+
+   //--- left an edit field: keyboard Delete targets the chart again
+   if(id == CHARTEVENT_OBJECT_ENDEDIT)
+     {
+      g_editFocus = false;
       return;
      }
 
@@ -1497,6 +1776,47 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          g_mouseP = pr;
          g_mouseValid = true;
         }
+      //--- anchor-point drag, driven from mouse events: hovering an anchor
+      //    disables chart panning up-front (otherwise the terminal starts a
+      //    scroll on the press), the press grabs it, the line follows the
+      //    cursor and the handles stay glued to that line
+      if(g_dotsId > 0 && g_mode == 0 && g_dragId == 0 && okPos)
+        {
+         if(down && !g_prevDown && g_anchorIdx == 0 &&
+            !InButtonArea((int)lparam, (int)dparam))
+           {
+            int aidx = 0;
+            if(AnchorNear((int)lparam, (int)dparam, aidx))
+              {
+               g_anchorIdx = aidx;
+               ChartSetInteger(0, CHART_MOUSE_SCROLL, false);
+              }
+           }
+         if(g_anchorIdx > 0)
+           {
+            ApplyAnchor(g_anchorIdx, t, pr);
+            if(!down)
+              {
+               g_anchorIdx   = 0;
+               g_lastClickMs = 0;   // release must not pair as a double-click
+              }
+           }
+         else
+            if(!down)
+              {
+               int  hidx = 0;
+               bool near = AnchorNear((int)lparam, (int)dparam, hidx);
+               if(near != g_anchorHover)
+                 {
+                  g_anchorHover = near;
+                  ChartSetInteger(0, CHART_MOUSE_SCROLL, !near);
+                 }
+              }
+        }
+      g_prevDown = down;
+      //--- follow scroll/zoom while idle (pixel-anchored objects)
+      if(g_dotsId > 0 && !down && g_anchorIdx == 0)
+         UpdateDots();
 
       //--- true double-click (bit 2 = double click flag arrives with the press)
       if(down && (flags & 2) != 0 && g_mode == 0 && g_dragId == 0 &&
@@ -1605,6 +1925,17 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       return;
      }
 
+   //--- chart scrolled/rescaled: reposition the pixel-anchored handle
+   if(id == CHARTEVENT_CHART_CHANGE)
+     {
+      if(g_dotsId > 0)
+        {
+         UpdateDots();
+         ChartRedraw();
+        }
+      return;
+     }
+
    //--- keyboard
    if(id == CHARTEVENT_KEYDOWN)
      {
@@ -1626,6 +1957,16 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          HidePanel();
          g_mode = 0;
          UpdateButtons();
+         return;
+        }
+      //--- DELETE: remove the whole selected position (the one with anchor points)
+      if(lparam == 46)
+        {
+         if(!g_editFocus && g_selId > 0)
+           {
+            DeletePos(g_selId);
+            HidePanel();
+           }
          return;
         }
       if(g_selId > 0)

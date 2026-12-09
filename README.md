@@ -58,11 +58,13 @@ TradingView-style risk/reward drawing tool for MT5, which has no built-in long/s
 
 ### Editing
 - **Drag lines**: TP or SL move freely (clamped to the correct side of entry); dragging the entry moves the whole box keeping R:R
-- **Double-click a line** → on-chart panel to set **SL distance (points)** and **risk ratio** numerically
-- **Keyboard** (after clicking a line to select it):
+- **Double-click a line or anywhere inside the box** → the position is selected, **3 anchor points** appear on that line (start / middle / end, like TradingView), and the on-chart panel opens to set **SL distance (points)** and **risk ratio** numerically
+- **Drag an anchor point**: vertically it moves the anchored line (dragging the entry line's anchor moves the whole box); horizontally the start/end anchors resize the box and the middle anchor slides it bar-by-bar
+- **Keyboard** (after clicking/double-clicking a position to select it):
   - `↑` / `↓` — snap the line to the nearest candle OHLC (open/high/low/close) in that direction, searched across the box's candles
   - `←` / `→` — shift the whole box by one bar (entry snaps to the candle's open time)
   - `PageUp` / `PageDown` — move the selected line by a fixed step in points
+  - `Delete` — **remove the whole selected position** (lines, boxes and labels; the anchor points mark the selected one)
 - **Candle snapping**: while drawing, entry/SL snap to the nearest candle OHLC and the box aligns to bar opens; hold **Ctrl** to draw freehand (also disableable via input)
 
 ### Position sizing

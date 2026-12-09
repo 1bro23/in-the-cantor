@@ -949,34 +949,56 @@ void MakePanelButton(const string nm, const int xd, const int y, const string tx
 
 void ShowPanel(const int id)
   {
+   //--- already showing this position: do nothing (prevents delete/recreate flicker)
+   if(g_panelOpen && g_panelId == id)
+      return;
    for(int i = 0; i < ArraySize(g_pos); i++)
      {
       if(g_pos[i].id != id)
          continue;
-      HidePanel();
       LSP_Pos p = g_pos[i];
       double slPts = MathAbs(p.entry - p.sl) / _Point;
       double slD   = MathAbs(p.entry - p.sl);
       double rr    = (slD > 0) ? MathAbs(p.tp - p.entry) / slD : InpDefaultRR;
       g_panelOpen = true;
       g_panelId   = id;
-      MakePanelLabel("LSPB_PTL", 110, 68, StringFormat("Position %d (%s)", id, p.dir > 0 ? "LONG" : "SHORT"));
-      MakePanelLabel("LSPB_PL1", 110, 94, "SL points:");
-      MakePanelEdit("LSPB_PV1", 100, 90, DoubleToString(slPts, 0));
-      MakePanelLabel("LSPB_PL2", 110, 120, "Risk ratio:");
-      MakePanelEdit("LSPB_PV2", 100, 116, DoubleToString(rr, 1));
-      MakePanelButton("LSPB_POK", 100, 144, "SET", clrForestGreen);
-      MakePanelButton("LSPB_PCL", 190, 144, "CLOSE", clrDarkSlateGray);
+      //--- move panel objects from off-screen into place and fill values
+      ObjectSetString(0, "LSPB_PTL", OBJPROP_TEXT, StringFormat("Position %d (%s)", id, p.dir > 0 ? "LONG" : "SHORT"));
+      ObjectSetInteger(0, "LSPB_PTL", OBJPROP_XDISTANCE, 110);
+      ObjectSetInteger(0, "LSPB_PL1", OBJPROP_XDISTANCE, 110);
+      ObjectSetInteger(0, "LSPB_PV1", OBJPROP_XDISTANCE, 100);
+      ObjectSetString(0, "LSPB_PV1", OBJPROP_TEXT, DoubleToString(slPts, 0));
+      ObjectSetInteger(0, "LSPB_PL2", OBJPROP_XDISTANCE, 110);
+      ObjectSetInteger(0, "LSPB_PV2", OBJPROP_XDISTANCE, 100);
+      ObjectSetString(0, "LSPB_PV2", OBJPROP_TEXT, DoubleToString(rr, 1));
+      ObjectSetInteger(0, "LSPB_POK", OBJPROP_XDISTANCE, 100);
+      ObjectSetInteger(0, "LSPB_PCL", OBJPROP_XDISTANCE, 190);
       ChartRedraw();
-      break;
+      return;
      }
   }
 
 void HidePanel()
   {
-   ObjectsDeleteAll(0, "LSPB_P", -1, -1);
+   //--- park objects off-screen instead of deleting them (no flicker,
+   //    no object-delete event storms)
+   string names[7] = { "LSPB_PTL", "LSPB_PL1", "LSPB_PL2", "LSPB_PV1", "LSPB_PV2", "LSPB_POK", "LSPB_PCL" };
+   for(int i = 0; i < 7; i++)
+      if(ObjectFind(0, names[i]) >= 0)
+         ObjectSetInteger(0, names[i], OBJPROP_XDISTANCE, 100000);
    g_panelOpen = false;
    g_panelId   = 0;
+  }
+
+void CreatePanelObjects()
+  {
+   MakePanelLabel("LSPB_PTL", 100000, 68, "");
+   MakePanelLabel("LSPB_PL1", 100000, 94, "SL points:");
+   MakePanelLabel("LSPB_PL2", 100000, 120, "Risk ratio:");
+   MakePanelEdit("LSPB_PV1", 100000, 90, "");
+   MakePanelEdit("LSPB_PV2", 100000, 116, "");
+   MakePanelButton("LSPB_POK", 100000, 144, "SET", clrForestGreen);
+   MakePanelButton("LSPB_PCL", 100000, 144, "CLOSE", clrDarkSlateGray);
   }
 
 void ApplyPanel()
@@ -1336,6 +1358,8 @@ int OnInit()
    LoadStats();
    RebuildFromChart();
    UpdateButtons();
+   CreatePanelObjects();
+   HidePanel();
    UpdateStats();
    return(INIT_SUCCEEDED);
   }

@@ -5,7 +5,7 @@ A small collection of custom MQL5 indicators for MT5:
 | Indicator | File | Purpose |
 |---|---|---|
 | [TradingTimeZones](TradingTimeZones.mq5) | Time-zone / trading-session boxes | Up to 8 configurable sessions with from/to times, repeat rules, per-zone color + transparent fill |
-| [RsiAlert](RsiAlert.mq5) | RSI overbought/oversold alert | Popup / sound / push alerts on RSI crosses, optional filter to alert only inside TradingTimeZones sessions |
+| [RsiAlert](RsiAlert.mq5) | RSI overbought/oversold alert | Popup / sound / push alerts on RSI crosses + vertical line at the alerted bar, optional filter to alert only inside TradingTimeZones sessions |
 | [LongShortPosition](LongShortPosition.mq5) | TradingView-style long/short tool | Drag-to-draw position boxes (entry/TP/SL) with R:R, lot calc, candle snapping, keyboard & dialog editing |
 
 All three are **chart-window, non-buffer indicators** — they draw objects only and never trade.
@@ -39,6 +39,7 @@ Standalone alert indicator; no plot, no repainting.
 - **RSI × signal-MA cross with midline filter**: alert when RSI crosses **above** its MA while still **below 50** (early buy momentum), or crosses **below** its MA while **above 50** (early sell momentum) — threshold via `InpMaLevel` (0 disables the filter); MA defaults to **SMMA 14** (smoothed), method selectable SMA/EMA/SMMA/LWMA
 - Both triggers fire **once per crossed bar**, on **closed bars** only (the cross is evaluated on bar close, so no repainting); if both happen on the same bar the alert lists both lines
 - Alert channels: popup `Alert()`, sound file, mobile push (`SendNotification`)
+- **Vertical line on alert**: when an alert fires, a `OBJ_VLINE` is drawn at the alerted (closed) bar — **blue for cross-up (buy), red for cross-down (sell)**; style/width configurable (`InpLineStyle`, `InpLineWidth`), toggle off with `InpDrawVLine`, capped at `InpMaxLines` (oldest lines auto-removed), cleaned up on indicator removal unless `InpClearLines = false`
 - Optional zone filter: `InpOnlyInZone = true` restricts alerts to bars that fall inside an active **TradingTimeZones** session (detected from its chart objects, so the indicators stay independent)
 - Works on the timeframe of the chart it is attached to; create separate instances per timeframe
 
